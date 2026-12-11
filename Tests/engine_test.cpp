@@ -220,13 +220,37 @@ int main()
                 v[(size_t) slotParam (0, S_TYPE)] = (float) t; v[(size_t) slotParam (0, S_MIX)] = 1;
                 const auto* info = fxInfo (t);
                 for (int k = 0; k < FX_PARAMS; ++k)
-                    v[(size_t) slotParam (0, S_P1 + k)] = vals == 0 ? info[k].def : vals == 1 ? info[k].min : info[k].max;
+                    v[(size_t) slotParam (0, S_P1 + k)] = vals == 0 ? fxNorm (info[k], info[k].def) : vals == 1 ? 0.0f : 1.0f;
                 eng->reset(); std::vector<float> L, R; render (*eng, v, 60, 0.4f, 0.4f, L, R);
                 bool bad = false; float pk = 0; for (auto x : L) { bad = bad || ! std::isfinite (x); pk = std::max (pk, std::fabs (x)); }
                 if (bad || pk > 30 || (vals == 0 && pk < 0.005f)) std::printf ("FX %s Satz %d: Spitze %.3f\n", fxNames()[(size_t) t].c_str(), vals, pk);
                 check (! bad && pk <= 30, fxNames()[(size_t) t].c_str());
                 if (vals == 0) check (pk > 0.005f, "FX klingt");
             }
+    }
+
+    // Forge: alle Baender Clean ohne Drive muss neutral bleiben (Weichen phasenrichtig), Drive muss etwas tun
+    {
+        float p[FX_PARAMS]; const FxP* info = fxInfo (FX_FORGE);
+        for (int k = 0; k < FX_PARAMS; ++k) p[k] = info[k].def;
+        p[0] = 5; p[5] = 0;
+        for (int b = 0; b < FORGE_BANDS; ++b) { p[FORGE_GLOBALS + b * FORGE_STRIDE] = 0; p[FORGE_GLOBALS + b * FORGE_STRIDE + 1] = 0; }
+        double worst = 0;
+        for (float hz : { 60.0f, 119.0f, 400.0f, 1000.0f, 3000.0f, 5000.0f, 9000.0f, 12000.0f, 16000.0f })
+        {
+            Forge f; const float sr = 48000; double in = 0, out = 0;
+            for (int blk = 0; blk < 200; ++blk)
+            {
+                float L[64], R[64];
+                for (int i = 0; i < 64; ++i) L[i] = R[i] = 0.5f * std::sin (2 * kPi * hz * (float) (blk * 64 + i) / sr);
+                float ref = 0; for (int i = 0; i < 64; ++i) ref += L[i] * L[i];
+                f.process (L, R, 64, p, sr);
+                if (blk > 100) { in += ref; for (int i = 0; i < 64; ++i) out += L[i] * L[i]; }
+            }
+            worst = std::max (worst, std::fabs (10.0 * std::log10 (out / in)));
+        }
+        std::printf ("Forge neutral: groesste Abweichung %.2f dB\n", worst);
+        check (worst < 0.3, "Forge neutral");
     }
 
     // Stimmung
@@ -254,7 +278,8 @@ int main()
             eng->reset(); std::vector<float> L, R;
             render (*eng, v, 48, 0.8f, 0.3f, L, R);
             bool bad = false; for (size_t i = 0; i < L.size(); ++i) if (! std::isfinite (L[i]) || ! std::isfinite (R[i])) bad = true;
-            check (! bad && peak (L, 0, 0.8f) < 3000, fxNames()[(size_t) type].c_str());
+            const bool extremeEq = type == FX_EQ && pattern == 1;   // 6 Baender je +30 dB doppelt: absichtlich riesig
+            check (! bad && (extremeEq || peak (L, 0, 0.8f) < 3000), fxNames()[(size_t) type].c_str());
         }
 
     // Modulation pro Stimme: Env auf Tune hebt jede Stimme einzeln, gezeichneter LFO bewegt den Pegel

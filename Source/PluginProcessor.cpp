@@ -77,7 +77,9 @@ TekkforgeProcessor::TekkforgeProcessor()
     for (auto& s : scope) s.store (0.0f);
     for (int l = 0; l < NUM_LFOS; ++l) shapeLane (l, 3);
     resetFxOrder();
+    for (int sl = 0; sl < NUM_SLOTS; ++sl) resetFxCurve (sl, FX_OFF);
     engine.fxOrder = fxOrder.data();
+    engine.fxCurves = &fxCurves;
     engine.curves = &curves;
     engine.modView = &modView;
     engine.samples = samples;
@@ -161,6 +163,10 @@ void TekkforgeProcessor::shapeLane (int lane, int shape)
 }
 
 // ---------------- FX-Kette ------------------------------------------------------
+void TekkforgeProcessor::resetFxCurve (int slot, int type)
+{
+    for (int i = 0; i < FX_CURVE_POINTS; ++i) fxCurves[(size_t) slot][(size_t) i].store (fxCurveDefault (type, i));
+}
 void TekkforgeProcessor::resetFxOrder()
 {
     for (int i = 0; i < NUM_SLOTS; ++i) fxOrder[(size_t) i].store (i);
@@ -217,6 +223,7 @@ void TekkforgeProcessor::setFxType (int slot, int type)
     const FxP* info = fxInfo (type);
     for (int k = 0; k < FX_PARAMS; ++k) setParamReal (param (slotParam (slot, S_P1 + k)), fxNorm (info[k], info[k].def));
     setParamReal (param (slotParam (slot, S_MIX)), fxDefaultMix (type));
+    resetFxCurve (slot, type);
     ++fxVersion;
 }
 int TekkforgeProcessor::addFx (int scope, int type, int atIndex)
@@ -249,6 +256,7 @@ int TekkforgeProcessor::duplicateFx (int slot)
         auto* p = param (slotParam (s, k));
         p->beginChangeGesture(); p->setValueNotifyingHost (param (slotParam (slot, k))->getValue()); p->endChangeGesture();
     }
+    for (int i = 0; i < FX_CURVE_POINTS; ++i) fxCurves[(size_t) s][(size_t) i].store (fxCurves[(size_t) slot][(size_t) i].load());
     ++fxVersion;
     return s;
 }
@@ -375,7 +383,7 @@ void TekkforgeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
 std::unique_ptr<juce::XmlElement> TekkforgeProcessor::stateToXml()
 {
     auto state = apvts.copyState();
-    for (const char* n : { "CURVES", "SAMPLES" }) state.removeChild (state.getChildWithName (n), nullptr);
+    for (const char* n : { "CURVES", "SAMPLES", "FXCURVES" }) state.removeChild (state.getChildWithName (n), nullptr);
     juce::ValueTree c ("CURVES");
     for (int l = 0; l < NUM_LFOS; ++l)
     {
@@ -398,10 +406,18 @@ std::unique_ptr<juce::XmlElement> TekkforgeProcessor::stateToXml()
             smp.addChild (e, -1, nullptr);
         }
     state.addChild (smp, -1, nullptr);
+    juce::ValueTree fc ("FXCURVES");
+    for (int sl = 0; sl < NUM_SLOTS; ++sl)
+    {
+        juce::StringArray s;
+        for (int i = 0; i < FX_CURVE_POINTS; ++i) s.add (juce::String (fxCurves[(size_t) sl][(size_t) i].load(), 4));
+        fc.setProperty ("c" + juce::String (sl), s.joinIntoString (","), nullptr);
+    }
+    state.addChild (fc, -1, nullptr);
     juce::StringArray ord;
     for (int i = 0; i < NUM_SLOTS; ++i) ord.add (juce::String (fxSlotAt (i)));
     state.setProperty ("fxorder", ord.joinIntoString (","), nullptr);
-    state.setProperty ("format", 5, nullptr);
+    state.setProperty ("format", 6, nullptr);
     return state.createXml();
 }
 
@@ -435,41 +451,67 @@ static void migrateOldState (juce::ValueTree& state)
             put (idOf (LY_KEY), 0.0f);
         }
 
-    // Vor 0.5: 3 statt 6 Slots je Ebene und 6 statt 16 Regler je Effekt
-    if (format < 5)
+    // Vor 0.5: 3 statt 6 Slots je Ebene und 6 Regler je Effekt. In 0.5: 16 Regler. Seit 0.6: 32 Regler.
+    if (format < 6)
     {
-        const auto newSlot = [] (int s) { return s < 8 ? s : 8 + ((s - 8) / legacy::SLOTS_PER_LAYER) * SLOTS_PER_LAYER + (s - 8) % legacy::SLOTS_PER_LAYER; };
-        for (auto c : state)
-        {
-            const auto id = c.getProperty ("id").toString();
-            if (! id.startsWithChar ('s') || ! id.containsChar ('_')) continue;
-            const auto num = id.substring (1).upToFirstOccurrenceOf ("_", false, false);
-            if (! num.containsOnly ("0123456789") || num.isEmpty()) continue;
-            c.setProperty ("id", "s" + juce::String (newSlot (num.getIntValue())) + "_" + id.fromFirstOccurrenceOf ("_", false, false), nullptr);
-        }
+        const int oldSpl = format < 5 ? legacy::SLOTS_PER_LAYER : legacy::V5_SLOTS_PER_LAYER;
+        const int oldStride = format < 5 ? legacy::S_COUNT : legacy::V5_S_COUNT;
+        const int oldSlots = format < 5 ? legacy::NUM_SLOTS : legacy::V5_NUM_SLOTS;
+        const int oldFx = format < 5 ? 6 : legacy::V5_FX_PARAMS;
+        const auto newSlot = [oldSpl] (int s) { return s < 8 ? s : 8 + ((s - 8) / oldSpl) * SLOTS_PER_LAYER + (s - 8) % oldSpl; };
+        if (format < 5)
+            for (auto c : state)
+            {
+                const auto id = c.getProperty ("id").toString();
+                if (! id.startsWithChar ('s') || ! id.containsChar ('_')) continue;
+                const auto num = id.substring (1).upToFirstOccurrenceOf ("_", false, false);
+                if (! num.containsOnly ("0123456789") || num.isEmpty()) continue;
+                c.setProperty ("id", "s" + juce::String (newSlot (num.getIntValue())) + "_" + id.fromFirstOccurrenceOf ("_", false, false), nullptr);
+            }
         // Modulationsziele sind Parameternummern, sie verschieben sich mit
-        const int oldEnd = SLOT_BASE + legacy::NUM_SLOTS * legacy::S_COUNT, shift = NUM_SLOTS * S_COUNT - legacy::NUM_SLOTS * legacy::S_COUNT;
+        const int oldEnd = SLOT_BASE + oldSlots * oldStride, shift = NUM_SLOTS * S_COUNT - oldSlots * oldStride;
         for (int i = 0; i < NUM_MODS; ++i)
             if (auto c = find ("mod" + juce::String (i) + "_target"); c.isValid())
             {
                 const int t = (int) c.getProperty ("value");
                 int n = t;
-                if (t >= SLOT_BASE && t < oldEnd) n = slotParam (newSlot ((t - SLOT_BASE) / legacy::S_COUNT), (t - SLOT_BASE) % legacy::S_COUNT);
+                if (t >= SLOT_BASE && t < oldEnd) n = slotParam (newSlot ((t - SLOT_BASE) / oldStride), (t - SLOT_BASE) % oldStride);
                 else if (t >= oldEnd) n = t + shift;
                 c.setProperty ("value", n, nullptr);
             }
-        // Neue Regler starten so, dass alte Sounds gleich klingen
         for (int s = 0; s < NUM_SLOTS; ++s)
         {
             const auto pre = "s" + juce::String (s) + "_";
             const auto tc = find (pre + "type");
             const int type = tc.isValid() ? (int) tc.getProperty ("value") : 0;
             const FxP* info = fxInfo (type);
-            for (int k = 6; k < FX_PARAMS; ++k)
+            const auto get = [&] (int k) { auto c = find (pre + "p" + juce::String (k + 1)); return c.isValid() ? (float) c.getProperty ("value") : 0.5f; };
+            const auto set = [&] (int k, float n) { put (pre + "p" + juce::String (k + 1), n); };
+            // Werte, deren Bereich sich geaendert hat, auf den gleichen echten Wert umrechnen
+            float old[6]; for (int k = 0; k < 6; ++k) old[k] = get (k);
+            if (type == FX_SIDECHAIN) set (0, std::round (old[0] * 3.0f) / 6.0f);
+            if (type == FX_PHASER) set (4, (2.0f + old[4] * 10.0f - 2.0f) / 22.0f);
+            // Neue Regler starten so, dass alte Sounds gleich klingen
+            for (int k = oldFx; k < FX_PARAMS; ++k)
             {
                 float def = info[k].def;
-                if ((type == FX_DELAY && k == 6) || (type == FX_REVERB && k == 6)) def = 0;   // kein Sync, kein Pre-Delay
-                put (pre + "p" + juce::String (k + 1), fxNorm (info[k], def));
+                if (format < 5 && ((type == FX_DELAY && k == 6) || (type == FX_REVERB && k == 6))) def = 0;   // kein Sync, kein Pre-Delay
+                set (k, fxNorm (info[k], def));
+            }
+            if (type == FX_EQ)
+            {
+                // Alter 3-Band-EQ (Low Shelf, Mitte, High Shelf) wird zu Band 1, 2 und 6 des neuen EQ
+                const FxP lo { "", -24, 24, 1, "", 0 }, lf { "", 30, 500, 0.4f, "", 0 }, mf { "", 100, 10000, 0.3f, "", 0 }, hf { "", 1000, 18000, 0.4f, "", 0 };
+                const auto band = [&] (int b, int kind, float hz, float gain, float q)
+                {
+                    const int base = b * FX_EQ_STRIDE;
+                    set (base, 1.0f); set (base + 1, fxNorm (info[base + 1], (float) kind)); set (base + 2, fxNorm (info[base + 2], hz));
+                    set (base + 3, fxNorm (info[base + 3], gain)); set (base + 4, fxNorm (info[base + 4], q));
+                };
+                for (int k = 0; k < FX_PARAMS; ++k) set (k, fxNorm (info[k], info[k].def));
+                band (0, EQ_LOWSHELF, fxReal (lf, old[1]), fxReal (lo, old[0]), 0.7f);
+                band (1, EQ_BELL, fxReal (mf, old[3]), fxReal (lo, old[2]), 1.0f);
+                band (5, EQ_HIGHSHELF, fxReal (hf, old[5]), fxReal (lo, old[4]), 0.7f);
             }
         }
     }
@@ -509,6 +551,17 @@ void TekkforgeProcessor::stateFromXml (const juce::XmlElement& xml)
             if (ok) for (int i = 0; i < NUM_SLOTS; ++i) fxOrder[(size_t) i].store (ord[i].getIntValue());
         }
         state.removeProperty ("fxorder", nullptr);
+    }
+    for (int sl = 0; sl < NUM_SLOTS; ++sl) resetFxCurve (sl, (int) state.getChildWithProperty ("id", "s" + juce::String (sl) + "_type").getProperty ("value", 0));
+    if (auto c = state.getChildWithName ("FXCURVES"); c.isValid())
+    {
+        for (int sl = 0; sl < NUM_SLOTS; ++sl)
+        {
+            auto t = juce::StringArray::fromTokens (c.getProperty ("c" + juce::String (sl)).toString(), ",", "");
+            if (t.size() == FX_CURVE_POINTS)
+                for (int i = 0; i < FX_CURVE_POINTS; ++i) fxCurves[(size_t) sl][(size_t) i].store (juce::jlimit (0.0f, 1.0f, t[i].getFloatValue()));
+        }
+        state.removeChild (c, nullptr);
     }
     if (auto c = state.getChildWithName ("CURVES"); c.isValid())
     {
@@ -602,7 +655,7 @@ std::unique_ptr<SampleData> TekkforgeProcessor::renderSound (int note, juce::Str
 
     auto eng = std::make_unique<Engine>();
     eng->allocate ((float) rate * (float) factor); eng->setSampleRate ((float) rate * (float) factor);
-    eng->curves = &curves; eng->samples = samples; eng->fxOrder = fxOrder.data(); eng->reset();
+    eng->curves = &curves; eng->samples = samples; eng->fxOrder = fxOrder.data(); eng->fxCurves = &fxCurves; eng->reset();
 
     std::unique_ptr<juce::dsp::Oversampling<float>> over;
     if (q > 0)
@@ -692,6 +745,7 @@ void TekkforgeProcessor::resetToDefaults()
     for (int m = 0; m < NUM_MODES * NUM_LAYERS; ++m) if (liveSamples[(size_t) m] != nullptr) installSample (m, nullptr);
     for (int l = 0; l < NUM_LFOS; ++l) shapeLane (l, 3);
     resetFxOrder();
+    for (int sl = 0; sl < NUM_SLOTS; ++sl) resetFxCurve (sl, FX_OFF);
     currentPreset = {};
 }
 

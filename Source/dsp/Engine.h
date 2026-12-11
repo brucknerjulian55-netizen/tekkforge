@@ -1,6 +1,6 @@
 // Tekkforge - Klangerzeugung. Jede Stimme spielt drei Ebenen. LFOs und Envs laufen wie in Vital pro Stimme.
 #pragma once
-#include "Eq.h"
+#include "FxSlot.h"
 #include <array>
 #include <atomic>
 
@@ -398,7 +398,8 @@ class Engine
 {
 public:
     Curves* curves = nullptr;
-    const std::atomic<int>* fxOrder = nullptr;   // Reihenfolge der FX-Kette je Bereich, NUM_SLOTS Eintraege; nullptr = Slotnummer
+    const std::atomic<int>* fxOrder = nullptr;
+    const FxCurves* fxCurves = nullptr;        // gezeichnete Kurven der Slots   // Reihenfolge der FX-Kette je Bereich, NUM_SLOTS Eintraege; nullptr = Slotnummer
     int slotAt (int pos) const
     {
         if (fxOrder == nullptr) return pos;
@@ -562,7 +563,12 @@ private:
         fxCtx.ppq = ppq >= 0 ? ppq : freePpq;
         fxCtx.sideLevel = sideLevel.load (std::memory_order_relaxed);
         fxCtx.bpm = bpm;
-        for (auto& x : slots) x.ctx = &fxCtx;
+        for (size_t i = 0; i < slots.size(); ++i) { slots[i].ctx = &fxCtx; slots[i].curve = fxCurves != nullptr ? (*fxCurves)[i].data() : nullptr; }
+        for (int l = 0; l < NUM_LAYERS; ++l)
+        {
+            float pk = 0; for (int i = 0; i < c; ++i) pk = std::max (pk, std::max (std::fabs (buf[l][0][i]), std::fabs (buf[l][1][i])));
+            fxCtx.layerLevel[l] = pk;
+        }
 
         for (int l = 0; l < NUM_LAYERS; ++l)
         {

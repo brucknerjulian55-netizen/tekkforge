@@ -75,6 +75,8 @@ public:
 
     // FX-Kette: je Position der Slot, der dort laeuft. Leere Slots stehen hinten.
     std::array<std::atomic<int>, tk::NUM_SLOTS> fxOrder;
+    tk::FxCurves fxCurves;                                 // gezeichnete Kurven (Waveshaper, Sidechain), wandern mit ins Preset
+    void resetFxCurve (int slot, int type);
     void resetFxOrder();
     int fxSlotAt (int pos) const { return fxOrder[(size_t) pos].load (std::memory_order_relaxed); }
     int fxPosition (int slot) const;                       // Position in der Kette, ab 0 innerhalb des Bereichs

@@ -46,7 +46,8 @@ constexpr int sampleSlot (int mode, int layer) { return mode * NUM_LAYERS + laye
 // Die Reihenfolge der Kette ist kein Parameter, sie liegt in der Kettenliste (fxOrder), so bleiben Automationen beim Umsortieren am Effekt.
 constexpr int NUM_MASTER_SLOTS = 8, SLOTS_PER_LAYER = 6, NUM_SLOTS = NUM_MASTER_SLOTS + NUM_LAYERS * SLOTS_PER_LAYER;
 constexpr int layerSlot (int layer, int i) { return NUM_MASTER_SLOTS + layer * SLOTS_PER_LAYER + i; }
-constexpr int FX_PARAMS = 16;
+constexpr int FX_PARAMS = 32;
+constexpr int FX_CURVE_POINTS = 64;                 // gezeichnete Kurve je Slot (Waveshaper, Sidechain)
 enum { S_ON = 0, S_TYPE, S_MIX, S_P1, S_COUNT = S_P1 + FX_PARAMS };
 constexpr int NUM_FX_SCOPES = 1 + NUM_LAYERS;      // Master, Ebene 1..3
 constexpr int scopeFirst (int scope) { return scope == 0 ? 0 : layerSlot (scope - 1, 0); }
@@ -56,7 +57,8 @@ constexpr int scopeOf (int slot) { return slot < NUM_MASTER_SLOTS ? 0 : 1 + (slo
 // Aufbau vor Version 0.5, fuer das Umrechnen alter Presets und Modulationsziele
 namespace legacy
 {
-constexpr int SLOTS_PER_LAYER = 3, NUM_SLOTS = 8 + 3 * 3, S_COUNT = 9;
+constexpr int SLOTS_PER_LAYER = 3, NUM_SLOTS = 8 + 3 * 3, S_COUNT = 9;     // bis 0.4
+constexpr int V5_SLOTS_PER_LAYER = 6, V5_NUM_SLOTS = 8 + 3 * 6, V5_S_COUNT = 19, V5_FX_PARAMS = 16;   // 0.5
 }
 
 // Modulation wie in Vital: Quellen laufen pro Stimme, LFO-Formen werden gezeichnet
@@ -110,13 +112,13 @@ enum FxType
 {
     FX_OFF = 0, FX_DIST, FX_FILTER, FX_CHORUS, FX_FLANGER, FX_PHASER, FX_DESTRUCTOR,
     FX_CRUSH, FX_DELAY, FX_REVERB, FX_EQ, FX_COMP, FX_CLIP, FX_SIDECHAIN,
-    FX_OTT, FX_TRANSIENT, FX_SHAPER, FX_STEREO, FX_SHIFT, FX_RING, FX_RUMBLE, FX_TAPE, FX_GATE, FX_TYPES
+    FX_OTT, FX_TRANSIENT, FX_SHAPER, FX_STEREO, FX_SHIFT, FX_RING, FX_RUMBLE, FX_TAPE, FX_GATE, FX_FORGE, FX_TYPES
 };
 inline const std::vector<std::string>& fxNames()
 {
     static const std::vector<std::string> n { "Leer", "Distortion", "Filter", "Chorus", "Flanger", "Phaser",
                                               "Destructor", "Bitcrush", "Delay", "Reverb", "EQ", "Kompressor", "Clipper", "Sidechain",
-                                              "OTT", "Transient", "Waveshaper", "Stereo", "Freq Shift", "Ring Mod", "Rumble", "Tape", "Gate" };
+                                              "OTT", "Transient", "Waveshaper", "Stereo", "Freq Shift", "Ring Mod", "Rumble", "Tape", "Gate", "Forge" };
     return n;
 }
 
@@ -126,6 +128,9 @@ struct FxP
     const char* items = nullptr;                                            // Stufen, durch | getrennt
     const char* group = nullptr;                                            // beginnt eine neue Gruppe auf der Effektseite
 };
+#define TK_EQKINDS "Glocke|Low Shelf|High Shelf|Low Cut|High Cut|Notch|Bandpass|Tilt"
+#define TK_SATS "Clean|Soft|Warm|Tube|Tape|Hard|Tekk|Asym|Fold|Rectify|Sinus|Bit|Screech"
+constexpr int FX_EQ_BANDS = 6, FX_EQ_STRIDE = 5, FORGE_BANDS = 5, FORGE_GLOBALS = 7, FORGE_STRIDE = 5;
 #define TK_DIVS "1/32|1/16T|1/16|1/16.|1/8T|1/8|1/8.|1/4T|1/4|1/4.|1/2|1/1|2/1|4/1"
 /** Laenge der Takt-Teiler in Vierteln, passend zu TK_DIVS */
 inline double fxDivBeats (int i) { static const double b[14] = { 0.125, 1.0 / 6.0, 0.25, 0.375, 1.0 / 3.0, 0.5, 0.75, 2.0 / 3.0, 1, 1.5, 2, 4, 8, 16 }; return b[std::clamp (i, 0, 13)]; }
@@ -145,8 +150,9 @@ inline const FxP* fxInfo (int type)
                                          {"Feedback",-0.95f,0.95f,1,"",0.6f}, {"Breite",0,1,1,"",0.6f}, {"Lowcut",20,800,0.4f,"Hz",20},
                                          TK_SYNC(0) };
     static const FxP phas[FX_PARAMS] = { {"Rate",0.02f,8,0.4f,"Hz",0.35f}, {"Tiefe",0,1,1,"",0.7f}, {"Center",150,8000,0.35f,"Hz",1000},
-                                         {"Feedback",-0.95f,0.95f,1,"",0.5f}, {"Stufen",2,12,1,"",6}, {"Breite",0,1,1,"",0.5f},
-                                         TK_SYNC(0) };
+                                         {"Feedback",-0.95f,0.95f,1,"",0.5f}, {"Stufen",2,24,1,"",6}, {"Breite",0,1,1,"",0.5f},
+                                         TK_SYNC(0),
+                                         {"LFO Form",0,3,1,"",0,"Sinus|Dreieck|Rampe|Zufall","Charakter"}, {"Spreizung",0,1,1,"",0}, {"Feedback Ton",500,20000,0.35f,"Hz",20000}, {"Drive",0,24,1,"dB",0} };
     static const FxP dest[FX_PARAMS] = { {"Drive",0,48,1,"dB",24}, {"Fold",0,1,1,"",0.4f}, {"Crush",0,1,1,"",0.15f},
                                          {"Phaser",0,1,1,"",0.6f}, {"Ph Rate",0.02f,8,0.4f,"Hz",0.6f}, {"Ph Feedb",-0.95f,0.95f,1,"",0.6f} };
     static const FxP crus[FX_PARAMS] = { {"Bits",2,16,1,"bit",8}, {"Downsample",1,40,0.5f,"x",4}, {"Ton",500,20000,0.35f,"Hz",14000},
@@ -157,26 +163,34 @@ inline const FxP* fxInfo (int type)
     static const FxP reve[FX_PARAMS] = { {"Größe",0,1,1,"",0.6f}, {"Dämpfung",0,1,1,"",0.45f}, {"Breite",0,1,1,"",1},
                                          {"Lowcut",20,2000,0.35f,"Hz",300}, {"Ton",500,20000,0.35f,"Hz",9000}, {"Output",-24,12,1,"dB",0},
                                          {"Pre-Delay",0,200,0.6f,"ms",10,nullptr,"Raum"}, {"Ducking",0,1,1,"",0,nullptr,"Ducking"} };
-    static const FxP equa[FX_PARAMS] = { {"Low",-24,24,1,"dB",0}, {"Low Freq",30,500,0.4f,"Hz",100}, {"Mid",-24,24,1,"dB",0},
-                                         {"Mid Freq",100,10000,0.3f,"Hz",1200}, {"High",-24,24,1,"dB",0}, {"High Freq",1000,18000,0.4f,"Hz",6000} };
+    #define TK_EQB(n, kind, hz) {"An",0,1,1,"",0,"Aus|An","Band " n}, {"Form",0,7,1,"",kind,TK_EQKINDS}, {"Frequenz",20,20000,0.3f,"Hz",hz}, {"Gain",-30,30,1,"dB",0}, {"Q",0.1f,18,0.4f,"",1}
+    static const FxP equa[FX_PARAMS] = { TK_EQB("1",1,60), TK_EQB("2",0,180), TK_EQB("3",0,500), TK_EQB("4",0,1500), TK_EQB("5",0,4500), TK_EQB("6",2,12000),
+                                         {"Cut-Flanke",0,2,1,"",1,"12 dB|24 dB|48 dB","Ausgang"}, {"Output",-24,12,1,"dB",0} };
     static const FxP comp[FX_PARAMS] = { {"Schwelle",-48,0,1,"dB",-18}, {"Ratio",1,20,0.5f,":1",4}, {"Attack",0.1f,100,0.4f,"ms",5},
                                          {"Release",10,800,0.4f,"ms",120}, {"Knee",0,12,1,"dB",3}, {"Makeup",-12,24,1,"dB",4},
                                          {"SC Hochpass",20,500,0.4f,"Hz",20,nullptr,"Detektor"} };
     static const FxP clip[FX_PARAMS] = { {"Drive",0,36,1,"dB",6}, {"Decke",-24,0,1,"dB",-1}, {"Weich",0,1,1,"",0.2f},
                                          {"Lowcut",20,800,0.4f,"Hz",20}, {"Ton",500,20000,0.35f,"Hz",20000}, {"Output",-24,12,1,"dB",0} };
-    static const FxP side[FX_PARAMS] = { {"Quelle",0,3,1,"",0,"Takt|Note|Audio|Link"}, {"Tiefe",0,1,1,"",0.85f}, {"Attack",0.1f,30,0.5f,"ms",1},
-                                         {"Länge",10,600,0.5f,"ms",180}, {"Bis Freq",60,20000,0.35f,"Hz",20000}, {"Pegel",0,1,1,"",0.1f} };
+    static const FxP side[FX_PARAMS] = { {"Quelle",0,6,1,"",0,"Takt|Note|Audio|Link|Ebene 1|Ebene 2|Ebene 3"}, {"Tiefe",0,1,1,"",0.85f}, {"Attack",0.1f,30,0.5f,"ms",1},
+                                         {"Länge",10,600,0.5f,"ms",180}, {"Bis Freq",60,20000,0.35f,"Hz",20000}, {"Pegel",0,1,1,"",0.1f},
+                                         {"Form",0,1,1,"",0,"Klassisch|Gezeichnet","Kurve"}, {"Takt-Länge",0,13,1,"",8,TK_DIVS} };
     static const FxP ott[FX_PARAMS]  = { {"Menge",0,1,1,"",0.4f}, {"Tief",0,1,1,"",0.7f}, {"Mitte",0,1,1,"",0.7f}, {"Hoch",0,1,1,"",0.7f}, {"Tempo",0,1,1,"",0.5f}, {"Output",-24,12,1,"dB",0} };
     static const FxP tran[FX_PARAMS] = { {"Anschlag",-1,1,1,"",0.4f}, {"Ausklang",-1,1,1,"",0}, {"Tempo",1,40,0.5f,"ms",8}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Soft Clip",0,1,1,"",0}, {"Output",-24,12,1,"dB",0} };
-    static const FxP wave[FX_PARAMS] = { {"Kurve",0,5,1,"",0,"Sinus|Stufe|Exp|Spitz|Chebyshev|Hart"}, {"Drive",0,36,1,"dB",12}, {"Bias",-1,1,1,"",0}, {"Ton",500,20000,0.35f,"Hz",14000}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Output",-24,12,1,"dB",-6} };
+    static const FxP wave[FX_PARAMS] = { {"Kurve",0,5,1,"",0,"Sinus|Stufe|Exp|Spitz|Chebyshev|Hart"}, {"Drive",0,36,1,"dB",12}, {"Bias",-1,1,1,"",0}, {"Ton",500,20000,0.35f,"Hz",14000}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Output",-24,12,1,"dB",-6},
+                                         {"Gezeichnet",0,1,1,"",0,"Aus|An","Kurve"}, {"Symmetrisch",0,1,1,"",1,"Aus|An"} };
     static const FxP ster[FX_PARAMS] = { {"Breite",0,2,1,"",1}, {"Mono bis",20,500,0.4f,"Hz",120}, {"Haas",0,30,1,"ms",0}, {"Balance",-1,1,1,"",0}, {"Seite Hoch",-12,12,1,"dB",0}, {"Output",-24,12,1,"dB",0} };
     static const FxP shif[FX_PARAMS] = { {"Shift",-2000,2000,1,"Hz",30}, {"Spreizung",0,1,1,"",0}, {"Feedback",0,0.9f,1,"",0}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Ton",500,20000,0.35f,"Hz",20000}, {"Output",-24,12,1,"dB",0} };
     static const FxP ring[FX_PARAMS] = { {"Frequenz",1,5000,0.3f,"Hz",220}, {"Form",0,1,1,"",0}, {"LFO Tiefe",0,1,1,"",0}, {"LFO Rate",0.05f,20,0.4f,"Hz",1}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Output",-24,12,1,"dB",0} };
     static const FxP rumb[FX_PARAMS] = { {"Pegel",0,1,1,"",0.5f}, {"Größe",0,1,1,"",0.7f}, {"Tiefpass",80,600,0.4f,"Hz",220}, {"Drive",0,30,1,"dB",12}, {"Ducking",0,1,1,"",0.8f}, {"Output",-24,12,1,"dB",0} };
     static const FxP tape[FX_PARAMS] = { {"Sättigung",0,1,1,"",0.4f}, {"Wow",0,1,1,"",0.1f}, {"Flutter",0,1,1,"",0.1f}, {"Höhen",1000,20000,0.35f,"Hz",12000}, {"Bass",-6,6,1,"dB",1}, {"Output",-24,12,1,"dB",0} };
     static const FxP gate[FX_PARAMS] = { {"Muster",0,5,1,"",0,"1/8|1/16|Tresillo|Gallop|Off|Stotter"}, {"Tiefe",0,1,1,"",1}, {"Weich",0,1,1,"",0.15f}, {"Länge",0.1f,1,1,"",0.6f}, {"Takt",0,3,1,"",1,"1/2|1/1|2x|4x"}, {"Output",-24,12,1,"dB",0} };
+    #define TK_FB(n, sat) {"Art",0,12,1,"",sat,TK_SATS,"Band " n}, {"Drive",0,36,1,"dB",6}, {"Dynamik",-1,1,1,"",0}, {"Mix",0,1,1,"",1}, {"Pegel",-24,12,1,"dB",0}
+    static const FxP forg[FX_PARAMS] = { {"Bänder",1,5,1,"",3,"1|2|3|4|5","Bänder"}, {"Trennung 1",30,18000,0.3f,"Hz",120}, {"Trennung 2",30,18000,0.3f,"Hz",1000},
+                                         {"Trennung 3",30,18000,0.3f,"Hz",5000}, {"Trennung 4",30,18000,0.3f,"Hz",12000}, {"Auto-Gain",0,1,1,"",1,"Aus|An","Ausgang"}, {"Output",-24,12,1,"dB",0},
+                                         TK_FB("1",3), TK_FB("2",6), TK_FB("3",2), TK_FB("4",4), TK_FB("5",1) };
     switch (type)
     {
+        case FX_FORGE: return forg;
         case FX_OTT: return ott; case FX_TRANSIENT: return tran; case FX_SHAPER: return wave; case FX_STEREO: return ster; case FX_SHIFT: return shif;
         case FX_RING: return ring; case FX_RUMBLE: return rumb; case FX_TAPE: return tape; case FX_GATE: return gate;
         case FX_SIDECHAIN: return side;
@@ -339,6 +353,7 @@ inline const char* fxHint (int t)
         case FX_RUMBLE:    return "Tiefe verzerrte Fahne hinter der Kick, wird vom Signal weggeduckt.";
         case FX_TAPE:      return "Sättigung mit Gleichlaufschwankung und Bass-Anhebung.";
         case FX_GATE:      return "Schneidet im Takt des Projekts. Für rollende Bässe und Stotter.";
+        case FX_FORGE:     return "Mehrband-Sättigung: bis zu 5 Bänder, jedes mit eigener Art, Drive und Dynamik.";
         default:           return "";
     }
 }

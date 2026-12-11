@@ -9,13 +9,15 @@ constexpr int NUM_EQS = NUM_LAYERS + 1, EQ_BANDS = 8;
 enum EqKind { EQ_BELL = 0, EQ_LOWSHELF, EQ_HIGHSHELF, EQ_LOWCUT, EQ_HIGHCUT, EQ_NOTCH, EQ_BANDPASS, EQ_TILT };
 enum EqStereo { ES_STEREO = 0, ES_MID, ES_SIDE, ES_LEFT, ES_RIGHT };
 
-struct Coef { float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0; };
+/** Koeffizienten in double: Bei tiefen Frequenzen und hoher Abtastrate (Oversampling) reicht float nicht,
+    dann rauscht die Anzeige und der Filter selbst wird ungenau. */
+struct Coef { double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0; };
 
 inline Coef eqCoef (int kind, float hz, float db, float q, float sr)
 {
-    const float A = std::pow (10.0f, db / 40.0f), w = 2.0f * kPi * std::clamp (hz, 10.0f, sr * 0.45f) / sr;
-    const float c = std::cos (w), s = std::sin (w), al = s / (2.0f * std::max (q, 0.05f)), sq = 2.0f * std::sqrt (A) * al;
-    float B0 = 1, B1 = 0, B2 = 0, A0 = 1, A1 = 0, A2 = 0;
+    const double A = std::pow (10.0, (double) db / 40.0), w = 2.0 * 3.14159265358979323846 * std::clamp ((double) hz, 10.0, (double) sr * 0.45) / (double) sr;
+    const double c = std::cos (w), s = std::sin (w), al = s / (2.0 * std::max ((double) q, 0.05)), sq = 2.0 * std::sqrt (A) * al;
+    double B0 = 1, B1 = 0, B2 = 0, A0 = 1, A1 = 0, A2 = 0;
     switch (kind)
     {
         case EQ_BELL:      B0 = 1 + al * A; B1 = -2 * c; B2 = 1 - al * A; A0 = 1 + al / A; A1 = -2 * c; A2 = 1 - al / A; break;
@@ -32,10 +34,10 @@ inline Coef eqCoef (int kind, float hz, float db, float q, float sr)
 }
 inline float coefDb (const Coef& q, float hz, float sr)
 {
-    const float w = 2.0f * kPi * hz / sr, c1 = std::cos (w), c2 = std::cos (2 * w);
-    const float n = q.b0 * q.b0 + q.b1 * q.b1 + q.b2 * q.b2 + 2 * (q.b0 * q.b1 + q.b1 * q.b2) * c1 + 2 * q.b0 * q.b2 * c2;
-    const float e = 1 + q.a1 * q.a1 + q.a2 * q.a2 + 2 * (q.a1 + q.a1 * q.a2) * c1 + 2 * q.a2 * c2;
-    return 10.0f * std::log10 (std::max (n, 1.0e-12f) / std::max (e, 1.0e-12f));
+    const double w = 2.0 * 3.14159265358979323846 * (double) hz / (double) sr, c1 = std::cos (w), c2 = std::cos (2 * w);
+    const double n = q.b0 * q.b0 + q.b1 * q.b1 + q.b2 * q.b2 + 2 * (q.b0 * q.b1 + q.b1 * q.b2) * c1 + 2 * q.b0 * q.b2 * c2;
+    const double e = 1 + q.a1 * q.a1 + q.a2 * q.a2 + 2 * (q.a1 + q.a1 * q.a2) * c1 + 2 * q.a2 * c2;
+    return (float) (10.0 * std::log10 (std::max (n, 1.0e-30) / std::max (e, 1.0e-30)));
 }
 
 /** Filterstufen eines Bandes: Cuts staffeln fuer 12, 24 oder 48 dB je Oktave, Tilt besteht aus zwei Shelves. */
@@ -95,9 +97,9 @@ public:
                 for (int i = 0; i < n; ++i)
                 {
                     const float x = 0.5f * (L[i] + R[i]);
-                    const float y = bp.b0 * x + detZ[b][0];
+                    const double y = bp.b0 * x + detZ[b][0];
                     detZ[b][0] = bp.b1 * x - bp.a1 * y + detZ[b][1]; detZ[b][1] = bp.b2 * x - bp.a2 * y;
-                    const float a = std::fabs (y);
+                    const float a = (float) std::fabs (y);
                     env[b] = a > env[b] ? atk * env[b] + (1 - atk) * a : rel * env[b] + (1 - rel) * a;
                 }
                 const float level = 20.0f * std::log10 (env[b] + 1.0e-6f);
@@ -124,12 +126,13 @@ public:
         }
     }
 private:
-    static float run (const Coef& c, float x, float* z)
+    static float run (const Coef& c, float x, double* z)
     {
-        const float y = c.b0 * x + z[0];
+        const double y = c.b0 * x + z[0];
         z[0] = c.b1 * x - c.a1 * y + z[1]; z[1] = c.b2 * x - c.a2 * y;
-        return y;
+        return (float) y;
     }
-    float sr = 44100, st[EQ_BANDS][4][2][2] {}, detZ[EQ_BANDS][2] {}, env[EQ_BANDS] {};
+    float sr = 44100, env[EQ_BANDS] {};
+    double st[EQ_BANDS][4][2][2] {}, detZ[EQ_BANDS][2] {};
 };
 } // namespace tk
