@@ -2682,16 +2682,16 @@ public:
             b->setColour (juce::ComboBox::outlineColourId, theme::line); addAndMakeVisible (*b);
         }
         rollBtn.onClick = [this] { d.p.roll.on.store (d.p.roll.on.load() ? 0 : 1); d.e.requestRebuild(); };
-        rollLayerBtn.onClick = [this]
+        rollLayerBtn.onClick = [this, safe = SafePointer<KickPage> (this)]
         {
             juce::PopupMenu m; for (int l = 0; l < NUM_LAYERS; ++l) m.addItem (l + 1, U (layerName (d.mode, l)), true, l == d.p.roll.layer.load());
-            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&rollLayerBtn), [sp = SafePointer<KickPage> (this)] (int r) { if (sp != nullptr && r > 0) { sp->d.p.roll.layer.store (r - 1); sp->d.e.requestRebuild(); } });
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&rollLayerBtn), [sp = safe] (int r) { if (sp != nullptr && r > 0) { sp->d.p.roll.layer.store (r - 1); sp->d.e.requestRebuild(); } });
         };
-        rollRateBtn.onClick = [this]
+        rollRateBtn.onClick = [this, safe = SafePointer<KickPage> (this)]
         {
             juce::PopupMenu m; const auto items = juce::StringArray::fromTokens (TK_DIVS, "|", "");
             for (int i = 0; i < items.size(); ++i) m.addItem (i + 1, items[i], true, i == d.p.roll.rate.load());
-            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&rollRateBtn), [sp = SafePointer<KickPage> (this)] (int r) { if (sp != nullptr && r > 0) { sp->d.p.roll.rate.store (r - 1); sp->d.e.requestRebuild(); } });
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&rollRateBtn), [sp = safe] (int r) { if (sp != nullptr && r > 0) { sp->d.p.roll.rate.store (r - 1); sp->d.e.requestRebuild(); } });
         };
         phaseBtn.onClick = [this]
         {
