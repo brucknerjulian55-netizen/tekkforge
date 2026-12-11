@@ -606,7 +606,7 @@ struct TekkforgeEditor::Preview : public juce::Thread
     explicit Preview (TekkforgeProcessor& pr) : juce::Thread ("Tekkforge Vorschau"), p (pr)
     {
         engine = std::make_unique<Engine>();
-        engine->allocate (44100.0f); engine->setSampleRate (44100.0f); engine->curves = &p.curves; engine->samples = p.samples; engine->fxOrder = p.fxOrder.data(); engine->fxCurves = &p.fxCurves;
+        engine->allocate (44100.0f); engine->setSampleRate (44100.0f); engine->curves = &p.curves; engine->samples = p.samples; engine->fxOrder = p.fxOrder.data(); engine->fxCurves = &p.fxCurves; engine->envShapes = &p.envShapes;
         startThread (juce::Thread::Priority::low);
     }
     ~Preview() override { stopThread (2000); }
@@ -658,7 +658,26 @@ struct TekkforgeEditor::Preview : public juce::Thread
                 fftData[(size_t) i] = (L[(size_t) i] + R[(size_t) i]) * 0.5f * (0.5f + 0.5f * std::cos (kPi * (float) i / (float) use));
             fft.performFrequencyOnlyForwardTransform (fftData.data());
             std::vector<float> spec (fftData.begin(), fftData.begin() + fftN / 2);
+            // Punch-Messung: Spitze der ersten 15 ms gegen den Koerper (40 bis 150 ms), Anteile aus dem Spektrum
+            float pk = 0, bodySum = 0; int bodySumN = 0, lastLoud = 0; float allPk = 0;
+            for (int i = 0; i < n; ++i)
+            {
+                const float a = std::fabs (L[(size_t) i]); allPk = juce::jmax (allPk, a);
+                if (i < (int) (0.015f * 44100.0f)) pk = juce::jmax (pk, a);
+                if (i >= (int) (0.04f * 44100.0f) && i < (int) (0.15f * 44100.0f)) { bodySum += a * a; ++bodySumN; }
+            }
+            for (int i = 0; i < n; ++i) if (std::fabs (L[(size_t) i]) > allPk * 0.01f) lastLoud = i;
+            const float rms = bodySumN > 0 ? std::sqrt (bodySum / (float) bodySumN) : 0.0f;
+            double eAll = 0, eSub = 0, eClick = 0;
+            for (int k = 1; k < fftN / 2; ++k)
+            {
+                const double hz = (double) k * 44100.0 / fftN, e2 = (double) spec[(size_t) k] * spec[(size_t) k];
+                eAll += e2; if (hz < 100.0) eSub += e2; if (hz > 2000.0) eClick += e2;
+            }
             std::lock_guard<std::mutex> l (m);
+            stats.punch = rms > 1e-5f ? juce::jlimit (-24.0f, 40.0f, 20.0f * std::log10 (pk / rms + 1e-6f)) : 0.0f;
+            stats.sub = eAll > 0 ? (float) (eSub / eAll) : 0.0f; stats.click = eAll > 0 ? (float) (eClick / eAll) : 0.0f;
+            stats.length = (float) lastLoud / 44.1f;
             waveLo = std::move (lo); waveHi = std::move (hi); staticSpec = std::move (spec); duration = secs; ++version;
         }
     }
@@ -667,7 +686,9 @@ struct TekkforgeEditor::Preview : public juce::Thread
     std::mutex m;
     std::array<float, NUM_PARAMS> want {}; int wantNote = 29; bool pending = false;
     std::vector<float> waveLo, waveHi, staticSpec; float duration = 0.3f; std::atomic<int> version { 0 };
+    TekkforgeEditor::KickStats stats;
 };
+TekkforgeEditor::KickStats TekkforgeEditor::kickStats() { std::lock_guard<std::mutex> l (preview->m); return preview->stats; }
 
 // Live-Spektrum mit den Zonen des aktuellen Modus
 class Spectrum : public Ticking
@@ -1621,8 +1642,15 @@ public:
             case FX_DESTRUCTOR: { const float gn = dbToGain (v (0)), fo = v (1); curve ([&] (float x) { const float i = (x * 2 - 1) * gn, s = softClip (i); return 0.5f + 0.46f * (s + fo * (std::sin (i * 2.2f) - s)); }); break; }
             case FX_CLIP:       { const float gn = dbToGain (v (0)), ce = dbToGain (v (1)), s = v (2); curve ([&] (float x) { const float i = (x * 2 - 1) * gn / ce; return 0.5f + 0.46f * ce * (juce::jlimit (-1.0f, 1.0f, i) * (1 - s) + softClip (i) * s); }); break; }
             case FX_CRUSH:      { const float st = std::pow (2.0f, v (0) - 1); curve ([&] (float x) { return 0.5f + 0.46f * std::round ((x * 2 - 1) * st) / st; }); break; }
-            case FX_FILTER:     { const float fc = v (1) * std::pow (2.0f, std::sin (phase * 6.283f) * v (5) * 3.0f);
-                                  curve ([&] (float x) { return 0.72f + 20.0f * std::log10 (svfMag ((int) v (0), xHz (x), fc, v (2)) + 1e-4f) / 60.0f; }); break; }
+            case FX_FILTER:     { const float fc = v (1) * std::pow (2.0f, std::sin (phase * 6.283f) * v (5) * 3.0f); const int ft = (int) v (0);
+                                  const auto mag = [&] (float hz) -> float
+                                  {
+                                      if (ft == 4) { const float m = svfMag (0, hz, fc, v (2) * 0.75f); return m * m; }
+                                      if (ft == 5) { const float m = svfMag (1, hz, fc, v (2) * 0.75f); return m * m; }
+                                      if (ft == 6) return 1.0f + 2.0f * v (2) * svfMag (2, hz, fc, v (2));
+                                      return svfMag (ft, hz, fc, v (2));
+                                  };
+                                  curve ([&] (float x) { return 0.72f + 20.0f * std::log10 (mag (xHz (x)) + 1e-4f) / 60.0f; }); break; }
             case FX_EQ:         { Biquad a, m, h; const float sr = 44100; a.set (Biquad::LOWSHELF, v (1), v (0), 0.7f, sr); m.set (Biquad::PEAK, v (3), v (2), 1, sr); h.set (Biquad::HIGHSHELF, v (5), v (4), 0.7f, sr);
                                   const auto mag = [&] (const Biquad& q, float f) { const float w = 6.2831853f * f / sr, c1 = std::cos (w), c2 = std::cos (2 * w);
                                       const float n = q.b0 * q.b0 + q.b1 * q.b1 + q.b2 * q.b2 + 2 * (q.b0 * q.b1 + q.b1 * q.b2) * c1 + 2 * q.b0 * q.b2 * c2;
@@ -1914,6 +1942,54 @@ private:
     Ed& d; int slot; bool shaper; int prev = -1; float prevY = 0;
 };
 
+/** Eigenes Gate-Muster: 16 Schritte, Klicken schaltet, Ziehen malt die Lautstaerke. Laeuft im Takt mit. */
+class FxStepEdit : public Ticking
+{
+public:
+    FxStepEdit (Ed& ed, int slotIndex) : d (ed), slot (slotIndex) {}
+    std::atomic<float>& pt (int i) const { return d.p.fxCurves[(size_t) slot][(size_t) i]; }
+    Rectangle<float> area() const { return getLocalBounds().toFloat().reduced (14.0f).withTrimmedTop (18.0f); }
+    void paint (Graphics& g) override
+    {
+        g.setColour (theme::well); g.fillRoundedRectangle (getLocalBounds().toFloat(), 6.0f);
+        const auto b = area(); const float w = b.getWidth() / 16.0f;
+        for (int i = 0; i < 16; ++i)
+        {
+            Rectangle<float> r (b.getX() + (float) i * w + 3, b.getY(), w - 6, b.getHeight());
+            g.setColour (theme::plateHi.withAlpha (i % 4 == 0 ? 0.9f : 0.55f)); g.fillRoundedRectangle (r, 4.0f);
+            const float v = pt (i).load(), h = r.getHeight() * v;
+            g.setColour (i == playing ? theme::ink : d.acc.withAlpha (0.5f + 0.5f * v)); g.fillRoundedRectangle (r.withTop (r.getBottom() - h), 4.0f);
+        }
+        g.setColour (theme::dim); g.setFont (theme::font (12.0f));
+        g.drawText (U ("Eigenes Muster: Klick schaltet einen Schritt, Ziehen malt die Lautstärke."), getLocalBounds().toFloat().reduced (14.0f, 4.0f).removeFromTop (16), juce::Justification::centredLeft, false);
+    }
+    int stepAt (float x) const { const auto b = area(); return juce::jlimit (0, 15, (int) ((x - b.getX()) / b.getWidth() * 16.0f)); }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        const int i = stepAt ((float) e.x); dragged = false; first = i;
+        pt (i).store (pt (i).load() > 0.5f ? 0.0f : 1.0f); repaint();
+    }
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        const auto b = area(); const int i = stepAt ((float) e.x);
+        if (! dragged && i == first && e.getDistanceFromDragStart() < 4) return;
+        dragged = true;
+        pt (i).store (juce::jlimit (0.0f, 1.0f, (b.getBottom() - (float) e.y) / b.getHeight())); repaint();
+    }
+    void tick() override
+    {
+        // laufender Schritt im Takt des Projekts
+        const int st = (int) d.p.rawValue (slotParam (slot, S_P1 + 4));
+        static const double rate[4] = { 0.5, 1, 2, 4 };
+        const double beat = d.p.engine.lfoBeat.load (std::memory_order_relaxed);
+        const int now = beat < 0 ? -1 : ((int) std::floor (beat * 4.0 * rate[juce::jlimit (0, 3, (int) std::round (fxReal (fxInfo (FX_GATE)[4], d.p.rawValue (slotParam (slot, S_P1 + 4)))))])) & 15;
+        (void) st;
+        if (now != playing) { playing = now; repaint(); }
+    }
+private:
+    Ed& d; int slot, playing = -1, first = -1; bool dragged = false;
+};
+
 class FxPage;
 /** Eine Zeile der Kette: Klick waehlt, Ziehen sortiert, Punkt rechts schaltet, x entfernt. */
 class FxChainRow : public Ticking
@@ -1997,6 +2073,7 @@ public:
             if (t == FX_EQ) { eqGraph = std::make_unique<EqGraph> (d, *analyzer, EqAccess::slotEq (d, s)); view = eqGraph.get(); }
             else if (t == FX_FORGE) { forgeView = std::make_unique<ForgeView> (d, *analyzer, s); view = forgeView.get(); }
             else if (drawn) { curveEdit = std::make_unique<FxCurveEdit> (d, s, t == FX_SHAPER); view = curveEdit.get(); }
+            else if (t == FX_GATE && (int) fxReal (info0[0], d.p.rawValue (slotParam (s, S_P1))) == 6) { stepEdit = std::make_unique<FxStepEdit> (d, s); view = stepEdit.get(); }
             else
             {
                 visual = std::make_unique<FxVisual> (d, s);
@@ -2194,6 +2271,7 @@ public:
         int key = t * 1000;
         if (t == FX_SHAPER || t == FX_SIDECHAIN) key += d.p.rawValue (slotParam (s, S_P1 + 6)) > 0.5f ? 1 : 0;
         if (t == FX_FORGE) key += 10 * (int) fxReal (fxInfo (FX_FORGE)[0], d.p.rawValue (slotParam (s, S_P1)));
+        if (t == FX_GATE) key += (int) fxReal (fxInfo (FX_GATE)[0], d.p.rawValue (slotParam (s, S_P1))) == 6 ? 1 : 0;
         if (t == FX_EQ) for (int i = 0; i < FX_EQ_BANDS; ++i) key += d.p.rawValue (slotParam (s, S_P1 + i * FX_EQ_STRIDE)) > 0.5f ? (2 << i) : 0;
         return key;
     }
@@ -2208,7 +2286,7 @@ private:
     std::vector<std::unique_ptr<juce::TextButton>> scopeTabs;
     juce::TextButton addBtn, typeBtn, dupBtn, resetBtn, delBtn;
     std::unique_ptr<Spectrum> analyzer; std::unique_ptr<FxVisual> visual;
-    std::unique_ptr<EqGraph> eqGraph; std::unique_ptr<ForgeView> forgeView; std::unique_ptr<FxCurveEdit> curveEdit;
+    std::unique_ptr<EqGraph> eqGraph; std::unique_ptr<ForgeView> forgeView; std::unique_ptr<FxCurveEdit> curveEdit; std::unique_ptr<FxStepEdit> stepEdit;
     juce::Component* view = nullptr; int visualKey = -1;
     std::vector<std::unique_ptr<juce::TextButton>> bandTabs;
 };
@@ -2375,6 +2453,316 @@ private:
     Ed& d; int eq; Spectrum spec; EqGraph graph; EqBar bar; Strip form, slope, stereo;
     juce::TextButton rangeBtn, startBtn;
     std::vector<std::unique_ptr<juce::TextButton>> tabs; std::vector<std::unique_ptr<Knob>> knobs;
+};
+
+// ---------------- Seite: Kick (Kurven wie in Kick 3, Tekk-Werkzeuge) -------
+/** Gezeichnete Huellkurve einer Ebene: Punkte ziehen, Raute in der Mitte biegt den Abschnitt,
+    Doppelklick setzt oder loescht einen Punkt. Aus: zeigt die klassische Kurve der Regler. */
+class EnvNodeEdit : public Ticking
+{
+public:
+    EnvNodeEdit (Ed& ed, int layerIndex, int whichEnv) : d (ed), layer (layerIndex), which (whichEnv) {}
+    EnvShape& sh() const { return d.p.envShapes[(size_t) envShapeIndex (d.mode, layer, which)]; }
+    float q (int p) const { return d.p.rawValue (modeParam (d.mode, Y (layer, p))); }
+    bool on() const { return sh().on.load() != 0; }
+    Rectangle<float> area() const { return getLocalBounds().toFloat().reduced (16.0f, 12.0f).withTrimmedTop (20.0f).withTrimmedBottom (14.0f); }
+    float classic (float x) const
+    {
+        if (which == 0) return std::pow (1.0f - x, 1.0f + q (LY_PCURVE) * 9.0f);
+        const float tA = juce::jmax (q (LY_ATT), 0.2f), tD = juce::jmax (q (LY_LEN), 1.0f), t = x * (tA + tD);
+        const float sus = q (LY_HOLD) > 0.5f ? q (LY_SUS) : 0.0f;
+        if (t < tA) return t / tA;
+        return sus + (1.0f - sus) * std::pow (1.0f - (t - tA) / tD, 0.6f + q (LY_CURVE) * 5.4f);
+    }
+    juce::Point<float> nodePos (int i) const { const auto b = area(); return { b.getX() + sh().x[i].load() * b.getWidth(), b.getBottom() - sh().y[i].load() * b.getHeight() }; }
+    juce::Point<float> bendPos (int i) const
+    {
+        const auto b = area(); const float x0 = sh().x[i].load(), x1 = sh().x[i + 1].load(), xm = 0.5f * (x0 + x1);
+        return { b.getX() + xm * b.getWidth(), b.getBottom() - sh().eval (xm) * b.getHeight() };
+    }
+    void paint (Graphics& g) override
+    {
+        g.setColour (theme::well); g.fillRoundedRectangle (getLocalBounds().toFloat(), 6.0f);
+        const auto b = area();
+        g.setColour (theme::line);
+        for (int i = 1; i < 8; ++i) g.drawVerticalLine ((int) (b.getX() + b.getWidth() * (float) i / 8.0f), b.getY(), b.getBottom());
+        for (int i = 1; i < 4; ++i) g.drawHorizontalLine ((int) (b.getY() + b.getHeight() * (float) i / 4.0f), b.getX(), b.getRight());
+        // Achsen: Zeit unten, Wert links
+        const float totalMs = which == 0 ? q (LY_PTIME) : juce::jmax (q (LY_ATT), 0.2f) + q (LY_LEN);
+        g.setColour (theme::dim); g.setFont (theme::font (11.5f));
+        for (int i = 0; i <= 4; ++i)
+            g.drawText (String (juce::roundToInt (totalMs * (float) i / 4.0f)) + " ms", Rectangle<float> (b.getX() + b.getWidth() * (float) i / 4.0f - 30, b.getBottom() + 1, 60, 13), juce::Justification::centred, false);
+        g.drawText (which == 0 ? "+" + String (juce::roundToInt (q (LY_PAMT))) + " st" : String ("100 %"), Rectangle<float> (b.getX() + 4, b.getY(), 80, 14), juce::Justification::centredLeft, false);
+        g.setColour (theme::ink); g.setFont (theme::font (14.0f, true));
+        g.drawText (which == 0 ? U ("Tonhöhe") : U ("Lautstärke"), getLocalBounds().reduced (16, 4).removeFromTop (18), juce::Justification::centredLeft, false);
+        Path p;
+        for (int i = 0; i <= 300; ++i)
+        {
+            const float x = (float) i / 300.0f, y = on() ? sh().eval (x) : classic (x);
+            const float px = b.getX() + x * b.getWidth(), py = b.getBottom() - juce::jlimit (0.0f, 1.0f, y) * b.getHeight();
+            if (i == 0) p.startNewSubPath (px, py); else p.lineTo (px, py);
+        }
+        Path f (p); f.lineTo (b.getRight(), b.getBottom()); f.lineTo (b.getX(), b.getBottom()); f.closeSubPath();
+        g.setColour (d.acc.withAlpha (on() ? 0.2f : 0.08f)); g.fillPath (f);
+        g.setColour (on() ? d.acc : d.acc.withAlpha (0.5f)); g.strokePath (p, juce::PathStrokeType (2.4f));
+        if (! on())
+        {
+            g.setColour (theme::dim); g.setFont (theme::font (13.0f));
+            g.drawText (U ("Klassische Kurve aus den Reglern. „Zeichnen“ macht daraus Punkte zum Ziehen."), b.reduced (10), juce::Justification::topRight, false);
+            return;
+        }
+        const int n = sh().count.load();
+        for (int i = 0; i < n - 1; ++i)
+        {
+            const auto m = bendPos (i);
+            Path dm; dm.addQuadrilateral (m.x, m.y - 5, m.x + 5, m.y, m.x, m.y + 5, m.x - 5, m.y);
+            g.setColour (i == hotBend ? theme::ink : theme::dim); g.fillPath (dm);
+        }
+        for (int i = 0; i < n; ++i)
+        {
+            const auto c = nodePos (i); const bool h = i == hotNode;
+            g.setColour (theme::ink); g.fillEllipse (c.x - (h ? 8.0f : 6.5f), c.y - (h ? 8.0f : 6.5f), h ? 16.0f : 13.0f, h ? 16.0f : 13.0f);
+            g.setColour (d.acc); g.fillEllipse (c.x - 3.5f, c.y - 3.5f, 7.0f, 7.0f);
+        }
+        if (hotNode >= 0)
+        {
+            const float val = sh().y[hotNode].load();
+            const String t = String (sh().x[hotNode].load() * totalMs, 1) + " ms  " + (which == 0 ? String (val * q (LY_PAMT), 1) + " st" : String (val * 100.0f, 0) + " %");
+            g.setColour (theme::ink); g.setFont (theme::font (12.5f, true));
+            g.drawText (t, b.reduced (8).removeFromBottom (18), juce::Justification::centredRight, false);
+        }
+    }
+    void findHot (juce::Point<float> p)
+    {
+        hotNode = hotBend = -1; float best = 12.0f;
+        const int n = sh().count.load();
+        for (int i = 0; i < n; ++i) if (const float r = nodePos (i).getDistanceFrom (p); r < best) { best = r; hotNode = i; }
+        if (hotNode < 0) for (int i = 0; i < n - 1; ++i) if (bendPos (i).getDistanceFrom (p) < 9.0f) hotBend = i;
+    }
+    void mouseMove (const juce::MouseEvent& e) override { if (! on()) return; findHot (e.position); repaint(); }
+    void mouseExit (const juce::MouseEvent&) override { hotNode = hotBend = -1; repaint(); }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (! on()) return;
+        findHot (e.position);
+        if (e.mods.isPopupMenu() && hotNode > 0 && hotNode < sh().count.load() - 1) { removeNode (hotNode); return; }
+        if (hotBend >= 0) startBend = sh().c[hotBend].load();
+    }
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (! on()) return;
+        const auto b = area(); auto& s = sh(); const int n = s.count.load();
+        if (hotNode >= 0)
+        {
+            float x = juce::jlimit (0.0f, 1.0f, (e.position.x - b.getX()) / b.getWidth());
+            if (hotNode == 0) x = 0; else if (hotNode == n - 1) x = 1;
+            else x = juce::jlimit (s.x[hotNode - 1].load() + 0.002f, s.x[hotNode + 1].load() - 0.002f, x);
+            s.x[hotNode].store (x); s.y[hotNode].store (juce::jlimit (0.0f, 1.0f, (b.getBottom() - e.position.y) / b.getHeight()));
+        }
+        else if (hotBend >= 0)
+        {
+            // nach oben ziehen biegt den Abschnitt nach oben, egal ob er steigt oder faellt
+            const float dir = s.y[hotBend + 1].load() >= s.y[hotBend].load() ? -1.0f : 1.0f;
+            s.c[hotBend].store (juce::jlimit (-1.0f, 1.0f, startBend + dir * (float) e.getDistanceFromDragStartY() / 120.0f));
+        }
+        repaint();
+    }
+    void mouseUp (const juce::MouseEvent&) override { if (on()) d.p.auditionNow.store (true); }
+    void mouseDoubleClick (const juce::MouseEvent& e) override
+    {
+        if (! on()) return;
+        findHot (e.position);
+        auto& s = sh(); const int n = s.count.load();
+        if (hotNode > 0 && hotNode < n - 1) { removeNode (hotNode); return; }
+        if (hotNode >= 0 || n >= ENV_NODES) return;
+        const auto b = area(); const float x = juce::jlimit (0.001f, 0.999f, (e.position.x - b.getX()) / b.getWidth());
+        std::vector<std::array<float, 3>> pts;
+        for (int i = 0; i < n; ++i)
+        {
+            pts.push_back ({ s.x[i].load(), s.y[i].load(), s.c[i].load() });
+            if (i < n - 1 && x > s.x[i].load() && x < s.x[i + 1].load())
+                pts.push_back ({ x, juce::jlimit (0.0f, 1.0f, (b.getBottom() - e.position.y) / b.getHeight()), 0.0f });
+        }
+        s.set (pts); repaint(); d.p.auditionNow.store (true);
+    }
+    void removeNode (int k)
+    {
+        auto& s = sh(); std::vector<std::array<float, 3>> pts;
+        for (int i = 0; i < s.count.load(); ++i) if (i != k) pts.push_back ({ s.x[i].load(), s.y[i].load(), s.c[i].load() });
+        s.set (pts); hotNode = -1; repaint(); d.p.auditionNow.store (true);
+    }
+    void tick() override
+    {
+        float sum = (float) d.p.kickVersion.load() + (float) sh().on.load() * 7.0f;
+        for (int p : { LY_PAMT, LY_PTIME, LY_PCURVE, LY_ATT, LY_LEN, LY_CURVE, LY_SUS, LY_HOLD }) sum = sum * 1.3f + q (p);
+        if (sum != last) { last = sum; repaint(); }
+    }
+private:
+    Ed& d; int layer, which, hotNode = -1, hotBend = -1; float startBend = 0, last = -1;
+};
+
+/** Balken der Punch-Messung */
+class KickMeter : public Ticking
+{
+public:
+    explicit KickMeter (Ed& ed) : d (ed) {}
+    void paint (Graphics& g) override
+    {
+        const auto st = d.e.kickStats();
+        struct Row { const char* name; float value, max; String text; };
+        const Row rows[4] = { { "Punch", st.punch + 6.0f, 30.0f, (st.punch >= 0 ? "+" : "") + String (juce::roundToInt (st.punch * 10.0f) / 10.0f) + " dB" },
+                              { "Sub-Anteil", st.sub * 100.0f, 100.0f, String (juce::roundToInt (st.sub * 100.0f)) + " %" },
+                              { "Klick-Anteil", st.click * 100.0f, 100.0f, String (juce::roundToInt (st.click * 100.0f)) + " %" },
+                              { "L\xc3\xa4nge", st.length, 1500.0f, String (juce::roundToInt (st.length)) + " ms" } };
+        auto b = getLocalBounds();
+        for (const auto& r : rows)
+        {
+            auto line = b.removeFromTop (30);
+            g.setColour (theme::dim); g.setFont (theme::font (12.5f));
+            g.drawText (String::fromUTF8 (r.name), line.removeFromLeft (100), juce::Justification::centredLeft, false);
+            g.setColour (theme::ink); g.drawText (r.text, line.removeFromRight (70), juce::Justification::centredRight, false);
+            auto bar = line.reduced (4, 10).toFloat();
+            g.setColour (theme::well); g.fillRoundedRectangle (bar, 3.0f);
+            g.setColour (d.acc); g.fillRoundedRectangle (bar.withWidth (bar.getWidth() * juce::jlimit (0.0f, 1.0f, r.value / r.max)), 3.0f);
+        }
+        g.setColour (theme::dim); g.setFont (theme::font (11.5f));
+        g.drawFittedText (U ("Gemessen an der Vorschau-Note. Punch = Spitze der ersten 15 ms gegen den Körper danach."), b, juce::Justification::topLeft, 2);
+    }
+    void tick() override { const auto st = d.e.kickStats(); const float s = st.punch + st.sub * 3 + st.click * 7 + st.length; if (s != last) { last = s; repaint(); } }
+private:
+    Ed& d; float last = -1;
+};
+
+class KickPage : public Ticking
+{
+public:
+    KickPage (Ed& ed, std::function<int (std::vector<float>&, std::vector<float>&, float&)> waveSrc)
+        : d (ed), layer (juce::jlimit (0, NUM_LAYERS - 1, ed.e.kickLayer)), pitch (ed, layer, 0), amp (ed, layer, 1), wave (ed, std::move (waveSrc)), meter (ed)
+    {
+        for (int l = 0; l < NUM_LAYERS; ++l)
+        {
+            auto b = std::make_unique<juce::TextButton> (U (layerName (d.mode, l)));
+            b->setColour (juce::TextButton::buttonColourId, l == layer ? d.acc : theme::well);
+            b->setColour (juce::TextButton::textColourOffId, l == layer ? theme::well : theme::ink);
+            b->setColour (juce::ComboBox::outlineColourId, theme::line);
+            b->onClick = [this, l] { d.e.kickLayer = l; d.e.requestRebuild(); };
+            addAndMakeVisible (*b); layerTabs.push_back (std::move (b));
+        }
+        for (int w = 0; w < 2; ++w)
+        {
+            auto& t = toggles[w]; auto& c = copyBtn[w];
+            const bool on = d.p.envShapes[(size_t) envShapeIndex (d.mode, layer, w)].on.load() != 0;
+            t.setButtonText (on ? U ("Gezeichnet") : U ("Zeichnen")); c.setButtonText (U ("Aus Reglern neu"));
+            for (auto* b : { &t, &c }) { b->setColour (juce::TextButton::buttonColourId, b == &t && on ? d.acc : theme::well); b->setColour (juce::TextButton::textColourOffId, b == &t && on ? theme::well : theme::ink); b->setColour (juce::ComboBox::outlineColourId, theme::line); addAndMakeVisible (*b); }
+            t.onClick = [this, w]
+            {
+                auto& s = d.p.envShapes[(size_t) envShapeIndex (d.mode, layer, w)];
+                if (s.on.load() == 0) { d.p.shapeFromClassic (d.mode, layer, w); s.on.store (1); }   // gleicher Klang, jetzt mit Punkten
+                else s.on.store (0);
+                ++d.p.kickVersion; d.p.auditionNow.store (true); d.e.requestRebuild();
+            };
+            c.onClick = [this, w] { d.p.shapeFromClassic (d.mode, layer, w); d.p.auditionNow.store (true); d.e.requestRebuild(); };
+            c.setEnabled (on);
+        }
+        const auto knob = [this] (int p, const char* name) { knobs.push_back (std::make_unique<Knob> (d, modeParam (d.mode, Y (layer, p)), U (name))); addAndMakeVisible (*knobs.back()); };
+        knob (LY_PAMT, "Pitch Menge"); knob (LY_PTIME, "Pitch Zeit"); knob (LY_PCURVE, "Pitch Kurve"); knob (LY_GLIDE, "Tail Pitch");
+        knob (LY_ATT, "Attack"); knob (LY_LEN, U ("Länge").toRawUTF8()); knob (LY_CURVE, "Kurve"); knob (LY_REL, "Release");
+        addAndMakeVisible (pitch); addAndMakeVisible (amp); addAndMakeVisible (wave); addAndMakeVisible (meter);
+
+        // Kickbass-Rolle
+        rollBtn.setButtonText (d.p.roll.on.load() ? U ("Rolle an") : U ("Rolle aus"));
+        rollLayerBtn.setButtonText (U ("Ebene: ") + U (layerName (d.mode, d.p.roll.layer.load())));
+        rollRateBtn.setButtonText (U ("Takt: ") + juce::StringArray::fromTokens (TK_DIVS, "|", "")[d.p.roll.rate.load()]);
+        phaseBtn.setButtonText (U ("Phase Topkick / Bass prüfen"));
+        flipBtn.setButtonText (U ("Bass-Phase drehen"));
+        for (auto* b : { &rollBtn, &rollLayerBtn, &rollRateBtn, &phaseBtn, &flipBtn })
+        {
+            const bool hl = b == &rollBtn && d.p.roll.on.load();
+            b->setColour (juce::TextButton::buttonColourId, hl ? d.acc : theme::well); b->setColour (juce::TextButton::textColourOffId, hl ? theme::well : theme::ink);
+            b->setColour (juce::ComboBox::outlineColourId, theme::line); addAndMakeVisible (*b);
+        }
+        rollBtn.onClick = [this] { d.p.roll.on.store (d.p.roll.on.load() ? 0 : 1); d.e.requestRebuild(); };
+        rollLayerBtn.onClick = [this]
+        {
+            juce::PopupMenu m; for (int l = 0; l < NUM_LAYERS; ++l) m.addItem (l + 1, U (layerName (d.mode, l)), true, l == d.p.roll.layer.load());
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&rollLayerBtn), [sp = SafePointer<KickPage> (this)] (int r) { if (sp != nullptr && r > 0) { sp->d.p.roll.layer.store (r - 1); sp->d.e.requestRebuild(); } });
+        };
+        rollRateBtn.onClick = [this]
+        {
+            juce::PopupMenu m; const auto items = juce::StringArray::fromTokens (TK_DIVS, "|", "");
+            for (int i = 0; i < items.size(); ++i) m.addItem (i + 1, items[i], true, i == d.p.roll.rate.load());
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&rollRateBtn), [sp = SafePointer<KickPage> (this)] (int r) { if (sp != nullptr && r > 0) { sp->d.p.roll.rate.store (r - 1); sp->d.e.requestRebuild(); } });
+        };
+        phaseBtn.onClick = [this]
+        {
+            const float c = d.p.phaseCheck (d.mode, 0, 1);
+            d.e.phaseResult = c;
+            d.e.requestRebuild();
+        };
+        flipBtn.onClick = [this]
+        {
+            PRef r { d.p.param (modeParam (d.mode, Y (1, LY_PHASE))) }; r.begin(); r.setReal (r.real() > 0.5f ? 0.0f : 1.0f); r.end();
+            d.e.phaseResult = d.p.phaseCheck (d.mode, 0, 1); d.e.requestRebuild();
+        };
+        flipBtn.setVisible (d.e.phaseResult < -0.05f && d.e.phaseResult > -1.5f);
+    }
+    void resized() override
+    {
+        auto b = getLocalBounds();
+        auto right = b.removeFromRight (380); b.removeFromRight (12);
+        auto tabs = b.removeFromTop (34);
+        for (auto& t : layerTabs) t->setBounds (tabs.removeFromLeft (150).withTrimmedRight (4));
+        b.removeFromTop (8);
+        const int h = (b.getHeight() - 8) / 2;
+        auto top = b.removeFromTop (h); b.removeFromTop (8);
+        layoutEnv (top, 0); layoutEnv (b, 1);
+
+        right.removeFromTop (4);
+        rightTitles[0] = right.removeFromTop (22);
+        auto r1 = right.removeFromTop (34); rollBtn.setBounds (r1.removeFromLeft (110)); r1.removeFromLeft (4); rollLayerBtn.setBounds (r1.removeFromLeft (140)); r1.removeFromLeft (4); rollRateBtn.setBounds (r1);
+        rightTexts[0] = right.removeFromTop (44);
+        rightTitles[1] = right.removeFromTop (22);
+        phaseBtn.setBounds (right.removeFromTop (34)); right.removeFromTop (4);
+        rightTexts[1] = right.removeFromTop (40);
+        flipBtn.setBounds (right.removeFromTop (30).removeFromLeft (200)); right.removeFromTop (10);
+        rightTitles[2] = right.removeFromTop (22);
+        meter.setBounds (right.removeFromTop (160)); right.removeFromTop (8);
+        wave.setBounds (right);
+    }
+    void layoutEnv (Rectangle<int> area, int w)
+    {
+        auto row = area.removeFromBottom (90);
+        auto btns = row.removeFromRight (150);
+        toggles[w].setBounds (btns.removeFromTop (40).reduced (0, 4)); copyBtn[w].setBounds (btns.removeFromTop (40).reduced (0, 4));
+        for (int k = 0; k < 4; ++k) knobs[(size_t) (w * 4 + k)]->setBounds (row.removeFromLeft (90));
+        (w == 0 ? pitch : amp).setBounds (area.withTrimmedBottom (6));
+    }
+    void paint (Graphics& g) override
+    {
+        static const char* titles[3] = { "KICKBASS-ROLLE", "PHASE", "PUNCH-MESSUNG" };
+        for (int i = 0; i < 3; ++i) { g.setColour (d.acc); g.setFont (theme::font (12.5f, true)); g.drawText (titles[i], rightTitles[i], juce::Justification::centredLeft, false); }
+        g.setColour (theme::dim); g.setFont (theme::font (12.0f));
+        g.drawFittedText (U ("Hältst du die Note, schlägt die gewählte Ebene im Takt neu an. Für rollende Kick-Bässe."), rightTexts[0], juce::Justification::centredLeft, 2);
+        String ph = U ("Prüft, ob sich Topkick und Bass im Tiefen verstärken oder auslöschen.");
+        const float c = d.e.phaseResult;
+        if (c > -1.5f) ph = c >= 0.05f ? U ("Gleichphasig (") + String (c, 2) + U ("): die Ebenen verstärken sich.")
+                          : c <= -0.05f ? U ("Auslöschung (") + String (c, 2) + U ("): Bass-Phase drehen bringt Druck.")
+                                        : U ("Neutral (") + String (c, 2) + U ("): kaum Überlappung im Tiefen.");
+        g.setColour (c <= -0.05f && c > -1.5f ? theme::hot : theme::dim);
+        g.drawFittedText (ph, rightTexts[1], juce::Justification::centredLeft, 2);
+    }
+    void tick() override
+    {
+        Ticking::tick();
+        if (d.p.kickVersion.load() != seenVersion) { seenVersion = d.p.kickVersion.load(); pitch.repaint(); amp.repaint(); }
+    }
+private:
+    Ed& d; int layer, seenVersion = -1;
+    EnvNodeEdit pitch, amp; WaveShapeView wave; KickMeter meter;
+    std::vector<std::unique_ptr<juce::TextButton>> layerTabs;
+    juce::TextButton toggles[2], copyBtn[2], rollBtn, rollLayerBtn, rollRateBtn, phaseBtn, flipBtn;
+    std::vector<std::unique_ptr<Knob>> knobs;
+    Rectangle<int> rightTitles[3], rightTexts[2];
 };
 
 // ---------------- Seite: Sample --------------------------------------------
@@ -2929,7 +3317,7 @@ private:
 class TopBar : public Ticking
 {
 public:
-    static constexpr int pageOrder[7] = { 0, 1, 2, 6, 3, 4, 5 };
+    static constexpr int pageOrder[8] = { 0, 7, 1, 2, 6, 3, 4, 5 };
     TopBar (TekkforgeEditor& editor, Ed& ed) : e (editor), d (ed), quality (d, G_QUALITY), master (d, G_MASTER, "Master")
     {
         addAndMakeVisible (quality); addAndMakeVisible (master);
@@ -2956,9 +3344,9 @@ public:
             g.setColour (sel ? theme::well : c); g.setFont (theme::font (14.0f, true));
             g.drawText (U (modeName (m)), r, juce::Justification::centred, false);
         }
-        static const char* pages[] = { "Synth", "Sample", "FX", "EQ", "Matrix", "Guide", "Presets" };
-        auto pa = pageArea(); const int pw = pa.getWidth() / 7;
-        for (int i = 0; i < 7; ++i)
+        static const char* pages[] = { "Synth", "Kick", "Sample", "FX", "EQ", "Matrix", "Guide", "Presets" };
+        auto pa = pageArea(); const int pw = pa.getWidth() / 8;
+        for (int i = 0; i < 8; ++i)
         {
             auto r = pa.removeFromLeft (pw).reduced (2, 8).toFloat();
             const bool sel = pageOrder[i] == e.getPage();
@@ -3003,7 +3391,7 @@ public:
             PRef r { d.p.param (G_MODE) }; r.begin(); r.setReal ((float) m); r.end();
         }
         else if (pageArea().contains (ev.getPosition()))
-            e.showPage (pageOrder[juce::jlimit (0, 6, (ev.x - pageArea().getX()) * 7 / pageArea().getWidth())]);
+            e.showPage (pageOrder[juce::jlimit (0, 7, (ev.x - pageArea().getX()) * 8 / pageArea().getWidth())]);
         else if (auditionArea().contains (ev.getPosition())) { e.auditionOn = ! e.auditionOn; repaint(); }
     }
     void tick() override
@@ -3082,6 +3470,7 @@ void TekkforgeEditor::rebuild()
         case 4:  page = std::make_unique<GuidePage> (d, specSrc); break;
         case 5:  page = std::make_unique<PresetsPage> (d); break;
         case 6:  page = std::make_unique<EqPage> (d); break;
+        case 7:  page = std::make_unique<KickPage> (d, waveSrc); break;
         default: page = std::make_unique<SynthPage> (d, waveSrc, specSrc); break;
     }
     addAndMakeVisible (*page);

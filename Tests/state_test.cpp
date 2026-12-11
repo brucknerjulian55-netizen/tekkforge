@@ -112,6 +112,10 @@ int main()
         setFx (sc, 6, 1); te->selectedSlot = sc; shot ("fx_sidechain", 2);
         setP (eqParam (0, 0, E_ON), 1); setP (eqParam (0, 1, E_ON), 1); setP (eqParam (0, 1, E_GAIN), 8);
         te->eqScope = 0; te->eqBand = 1; shot ("eq_page", 6);
+        p.shapeFromClassic (KICK, 0, 0); p.envShapes[(size_t) envShapeIndex (KICK, 0, 0)].on = 1; p.roll.on = 1;
+        te->phaseResult = p.phaseCheck (KICK, 0, 1);
+        std::printf ("Phasen-Check Standard-Kick: %.2f\n", te->phaseResult);
+        te->kickLayer = 0; shot ("kick_page", 7);
     }
     std::printf ("%s (%d Fehler)\n", fails == 0 ? "alles ok" : "FEHLER", fails);
     return fails == 0 ? 0 : 1;

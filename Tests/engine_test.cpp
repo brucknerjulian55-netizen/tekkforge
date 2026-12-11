@@ -253,6 +253,30 @@ int main()
         check (worst < 0.3, "Forge neutral");
     }
 
+    // Kickbass-Rolle und gezeichnete Huellkurve
+    {
+        EnvShapes shapes; RollSettings roll; roll.on = 1; roll.layer = 1; roll.rate = 2;     // 1/16
+        eng->envShapes = &shapes; eng->roll = &roll;
+        auto v = defaults(); v[G_MODE] = KICK; v[G_LIMIT] = 0;
+        const auto Yp = [] (int l, int p) { return (size_t) modeParam (KICK, Y (l, p)); };
+        v[Yp (1, LY_SOLO)] = 1; v[Yp (1, LY_LEN)] = 30; v[Yp (1, LY_HOLD)] = 0; v[Yp (1, LY_PAMT)] = 0;
+        eng->reset(); std::vector<float> L, R;
+        render (*eng, v, 33, 0.5f, 0.45f, L, R);
+        const float stepS = 60.0f / 170.0f * 0.25f;
+        const float hit = peak (L, stepS + 0.002f, stepS + 0.02f), gap = peak (L, stepS - 0.03f, stepS - 0.005f);
+        std::printf ("Rolle: nach dem Schritt %.3f, davor %.3f\n", hit, gap);
+        check (hit > 0.1f && gap < hit * 0.2f, "Rolle schlaegt neu an");
+        roll.on = 0;
+        // Gezeichnete Lautstaerke: lange voll, dann aus
+        auto& a = shapes[(size_t) envShapeIndex (KICK, 1, 1)]; a.set ({ { 0, 1, 0 }, { 0.8f, 1, 0 }, { 1, 0, 0 } }); a.on = 1;
+        v[Yp (1, LY_LEN)] = 200;
+        eng->reset(); render (*eng, v, 33, 0.4f, 0.35f, L, R);
+        const float mid = peak (L, 0.12f, 0.15f), after = peak (L, 0.25f, 0.3f);
+        std::printf ("Gezeichnete Huellkurve: bei 70%% %.3f, danach %.3f\n", mid, after);
+        check (mid > 0.3f && after < 0.01f, "gezeichnete Lautstaerke");
+        a.on = 0; eng->envShapes = nullptr; eng->roll = nullptr;
+    }
+
     // Stimmung
     {
         auto v = defaults(); v[G_MODE] = KICK;

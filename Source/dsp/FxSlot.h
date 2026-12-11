@@ -12,6 +12,7 @@ using FxCurves = std::array<std::array<std::atomic<float>, FX_CURVE_POINTS>, NUM
 inline float fxCurveDefault (int type, int i)
 {
     const float x = (float) i / (float) (FX_CURVE_POINTS - 1);
+    if (type == FX_GATE) return i < 16 && i % 4 != 3 ? 1.0f : 0.0f;
     if (type == FX_SIDECHAIN) { const float t = std::min (1.0f, x / 0.45f); return t * t * (3.0f - 2.0f * t); }
     const float v = x * 2.0f - 1.0f; return 0.5f + 0.5f * softClip (v * 1.8f) / softClip (1.8f);
 }
@@ -68,7 +69,7 @@ public:
         }
         for (auto& x : xo) x.reset();
         for (auto& e : ottEnv) e = 0;
-        tFast = tSlow = 0; duckEnv = 0; tapeKey = 1.0e9f; ringPh = 0; gateNow = 1;
+        tFast = tSlow = 0; duckEnv = 0; distEnv = filtEnv = compRms = 0; crushLeft[0] = 0; crushLeft[1] = 1 << 30; svf2[0].reset(); svf2[1].reset(); tapeKey = 1.0e9f; ringPh = 0; gateNow = 1;
         std::memset (shiftZ, 0, sizeof shiftZ); shiftPh[0] = shiftPh[1] = 0; shiftFb[0] = shiftFb[1] = 0;
         duckTime = 1.0e6f; lastBeat = -1.0e9; lastNotes = -1; sideOver = false;
         phaser.reset(); forge.reset(); eqx.reset(); scPhaseStart = 0; wr = 0; lfo = 0; holdCount = 0; envDb = 0; lastEqKey = 1e30f;
@@ -98,12 +99,13 @@ public:
         };
         if (type == FX_FILTER) synced (4, 6);
         if (type == FX_CHORUS || type == FX_FLANGER || type == FX_PHASER) synced (0, 6);
+        if (type == FX_RING) synced (3, 6);
 
         switch (type)
         {
             case FX_DIST:       distortion (L, R, n, p); break;
             case FX_FILTER:     filter (L, R, n, p); break;
-            case FX_CHORUS:     modDelay (L, R, n, p[0], p[1] * 6.0f, p[2], p[3], p[4], p[5]); break;
+            case FX_CHORUS:     modDelay (L, R, n, p[0], p[1] * 6.0f, p[2], p[3], p[4], p[5], (int) p[8]); break;
             case FX_FLANGER:    modDelay (L, R, n, p[0], p[1] * p[2], p[2], p[3], p[4], p[5]); break;
             case FX_PHASER:     phaser.process (L, R, n, p[0], p[1], p[2], p[3], std::max (2, (int) std::round (p[4])), p[5], sr, (int) p[8], p[9], p[10], p[11]); break;
             case FX_FORGE:      forge.process (L, R, n, p, sr); break;
@@ -138,24 +140,53 @@ public:
 private:
     void distortion (float* L, float* R, int n, const float* p)
     {
-        const float g = dbToGain (p[0]), out = dbToGain (p[5]); const int t = (int) p[1];
+        const float g = dbToGain (p[0]), out = dbToGain (p[5]); const int t = (int) p[1], area = (int) p[7];
         setLowcut (p[4]); setTone (p[2]);
+        const float atk = std::exp (-1.0f / (0.004f * sr)), rel = std::exp (-1.0f / (0.1f * sr)), base = shape (p[3] * 0.3f, t, p[3]);
         for (int i = 0; i < n; ++i)
         {
-            L[i] = post[0].lp (hp[0].hp (shape (L[i] * g + p[3] * 0.3f, t, p[3]) - shape (p[3] * 0.3f, t, p[3]))) * out;
-            R[i] = post[1].lp (hp[1].hp (shape (R[i] * g + p[3] * 0.3f, t, p[3]) - shape (p[3] * 0.3f, t, p[3]))) * out;
+            float a = L[i], b = R[i];
+            if (area > 0) { const float m = 0.5f * (a + b), sd = 0.5f * (a - b); a = area == 1 ? m : sd; b = area == 1 ? sd : m; }
+            float gg = g;
+            if (p[6] != 0.0f)
+            {
+                // Dynamik: lauter Eingang faehrt den Drive hoch (positiv) oder runter (negativ)
+                const float lv = std::max (std::fabs (a), std::fabs (b));
+                distEnv = lv > distEnv ? atk * distEnv + (1 - atk) * lv : rel * distEnv + (1 - rel) * lv;
+                gg *= dbToGain (p[6] * 18.0f * std::clamp ((20.0f * std::log10 (distEnv + 1e-6f) + 36.0f) / 36.0f, 0.0f, 1.0f));
+            }
+            a = post[0].lp (hp[0].hp (shape (a * gg + p[3] * 0.3f, t, p[3]) - base)) * out;
+            if (area == 0) b = post[1].lp (hp[1].hp (shape (b * gg + p[3] * 0.3f, t, p[3]) - base)) * out;
+            if (area == 1) { L[i] = a + b; R[i] = a - b; }
+            else if (area == 2) { L[i] = b + a; R[i] = b - a; }
+            else { L[i] = a; R[i] = b; }
         }
     }
     void filter (float* L, float* R, int n, const float* p)
     {
         const float g = dbToGain (p[3]); const int t = (int) p[0];
         lfo += p[4] * (float) n / sr; if (lfo >= 1) lfo -= 1;
-        const float hz = p[1] * std::pow (2.0f, std::sin (2 * kPi * lfo) * p[5] * 3.0f);
-        svf[0].set (hz, p[2], sr); svf[1].set (hz, p[2], sr);
-        for (int i = 0; i < n; ++i)
+        float hz = p[1] * std::pow (2.0f, std::sin (2 * kPi * lfo) * p[5] * 3.0f);
+        if (p[8] != 0.0f)
         {
-            L[i] = svf[0].process (p[3] > 0 ? softClip (L[i] * g) : L[i], t);
-            R[i] = svf[1].process (p[3] > 0 ? softClip (R[i] * g) : R[i], t);
+            // Env-Folger: der Eingangspegel schiebt den Cutoff um bis zu 4 Oktaven
+            const float rel = std::exp (-(float) n / (p[9] * 0.001f * sr)), atk = std::exp (-(float) n / (0.002f * sr));
+            float lv = 0; for (int i = 0; i < n; ++i) lv = std::max (lv, std::max (std::fabs (L[i]), std::fabs (R[i])));
+            filtEnv = lv > filtEnv ? atk * filtEnv + (1 - atk) * lv : rel * filtEnv + (1 - rel) * lv;
+            hz *= std::pow (2.0f, p[8] * 4.0f * std::clamp ((20.0f * std::log10 (filtEnv + 1e-6f) + 48.0f) / 48.0f, 0.0f, 1.0f));
+        }
+        for (int c = 0; c < 2; ++c) { svf[c].set (hz, p[2], sr); svf2[c].set (hz, t >= 4 && t <= 5 ? p[2] * 0.5f : p[2], sr); }
+        for (int c = 0; c < 2; ++c)
+        {
+            float* x = c ? R : L;
+            for (int i = 0; i < n; ++i)
+            {
+                const float in = p[3] > 0 ? softClip (x[i] * g) : x[i];
+                if (t == 4) x[i] = svf2[c].process (svf[c].process (in, 0), 0);
+                else if (t == 5) x[i] = svf2[c].process (svf[c].process (in, 1), 1);
+                else if (t == 6) { float lo, hi, bd; svf[c].tick (in, lo, hi, bd); x[i] = in + bd * 2.0f * p[2]; }   // Peak: Band anheben, Reso = Menge
+                else x[i] = svf[c].process (in, t);
+            }
         }
     }
     float readDl (int c, float samples) const
@@ -165,17 +196,25 @@ private:
         const int a = (int) pos, b = (a + 1) % dlLen; const float f = pos - (float) a;
         return dl[c][(size_t) a] + (dl[c][(size_t) b] - dl[c][(size_t) a]) * f;
     }
-    void modDelay (float* L, float* R, int n, float rate, float depthMs, float baseMs, float fb, float width, float lowcut)
+    void modDelay (float* L, float* R, int n, float rate, float depthMs, float baseMs, float fb, float width, float lowcut, int voices = 1)
     {
         setLowcut (lowcut);
-        const float inc = rate / sr, ms = sr * 0.001f;
+        voices = std::clamp (voices, 1, 4);
+        const float inc = rate / sr, ms = sr * 0.001f, vg = 1.0f / std::sqrt ((float) voices);
         for (int i = 0; i < n; ++i)
         {
             lfo += inc; if (lfo >= 1) lfo -= 1;
-            const float a = std::sin (2 * kPi * lfo), b = std::sin (2 * kPi * (lfo + width * 0.5f));
-            const float tl = std::max (1.0f, (baseMs + depthMs * 0.5f * (1 + a)) * ms);
-            const float tr = std::max (1.0f, (baseMs + depthMs * 0.5f * (1 + b)) * ms);
-            const float yl = readDl (0, tl), yr = readDl (1, tr);
+            float yl = 0, yr = 0;
+            for (int v = 0; v < voices; ++v)
+            {
+                // Mehrere Stimmen: gleiche Bewegung, versetzte Phase und leicht andere Grundverzoegerung
+                const float off = (float) v / (float) voices, bm = baseMs * (1.0f + 0.13f * (float) v);
+                const float a = std::sin (2 * kPi * (lfo + off)), b = std::sin (2 * kPi * (lfo + off + width * 0.5f));
+                const float tl = std::max (1.0f, (bm + depthMs * 0.5f * (1 + a)) * ms);
+                const float tr = std::max (1.0f, (bm + depthMs * 0.5f * (1 + b)) * ms);
+                yl += readDl (0, tl); yr += readDl (1, tr);
+            }
+            yl *= vg; yr *= vg;
             dl[0][(size_t) wr] = hp[0].hp (L[i]) + softClip (yl * fb);
             dl[1][(size_t) wr] = hp[1].hp (R[i]) + softClip (yr * fb);
             if (++wr >= dlLen) wr = 0;
@@ -211,16 +250,16 @@ private:
     void crush (float* L, float* R, int n, const float* p)
     {
         const float steps = std::pow (2.0f, p[0] - 1.0f), out = dbToGain (p[5]);
-        const int every = std::max (1, (int) std::round (p[1] * sr / 44100.0f));
+        const float every = std::max (1.0f, std::round (p[1] * sr / 44100.0f));
+        const bool split = p[7] > 0.5f;
         setLowcut (p[4]); setTone (p[2]);
+        const auto next = [&] { return std::max (1, (int) std::round (every * (1.0f + p[6] * (noise() * 2.0f - 1.0f) * 0.75f))); };
         for (int i = 0; i < n; ++i)
         {
-            if (holdCount++ % every == 0)
-            {
-                const float d = p[3] * (noise() - 0.5f) / steps;
-                hold[0] = std::round ((L[i] + d) * steps) / steps;
-                hold[1] = std::round ((R[i] + d) * steps) / steps;
-            }
+            const float d = p[3] * (noise() - 0.5f) / steps;
+            if (--crushLeft[0] <= 0) { crushLeft[0] = next(); hold[0] = std::round ((L[i] + d) * steps) / steps; if (! split) { hold[1] = std::round ((R[i] + d) * steps) / steps; crushLeft[1] = crushLeft[0]; } }
+            if (split && --crushLeft[1] <= 0) { crushLeft[1] = next(); hold[1] = std::round ((R[i] + d) * steps) / steps; }
+            if (split && crushLeft[1] > 100000) crushLeft[1] = (int) every / 2;
             L[i] = post[0].lp (hp[0].hp (hold[0])) * out;
             R[i] = post[1].lp (hp[1].hp (hold[1])) * out;
         }
@@ -231,14 +270,17 @@ private:
         float ms = p[0];
         if (p[6] > 0.5f && ctx != nullptr) ms = (float) (fxDivBeats ((int) p[7]) * 60000.0 / std::max (20.0, ctx->bpm));
         const float t = std::clamp (ms * 0.001f * sr, 1.0f, (float) dlLen - 4.0f), pp = p[4], width = p[5];
+        const float tOff = p[11] * 0.001f * sr, wow = p[9] * 0.003f * sr, dg = dbToGain (p[10]), fbNorm = 1.0f / std::sqrt (dg);
         for (int i = 0; i < n; ++i)
         {
             const float duck = duckGain (L[i], R[i], p[8]);
-            const float yl = readDl (0, t), yr = readDl (1, t);
+            float tm = t;
+            if (wow > 0) { lfo += 0.6f / sr; if (lfo >= 1) lfo -= 1; tm += wow * (1.0f + std::sin (2 * kPi * lfo)); }
+            const float yl = readDl (0, std::min (tm, (float) dlLen - 4.0f)), yr = readDl (1, std::clamp (tm + tOff, 1.0f, (float) dlLen - 4.0f));
             const float inL = post[0].lp (hp[0].hp (L[i])), inR = post[1].lp (hp[1].hp (R[i]));
             const float m = (inL + inR) * 0.5f;
-            dl[0][(size_t) wr] = (inL * (1 - pp) + m * pp) + softClip (((1 - pp) * yl + pp * yr) * p[1]);
-            dl[1][(size_t) wr] = (inR * (1 - pp)) + softClip (((1 - pp) * yr + pp * yl) * p[1]);
+            dl[0][(size_t) wr] = (inL * (1 - pp) + m * pp) + softClip (((1 - pp) * yl + pp * yr) * p[1] * dg) * fbNorm;
+            dl[1][(size_t) wr] = (inR * (1 - pp)) + softClip (((1 - pp) * yr + pp * yl) * p[1] * dg) * fbNorm;
             if (++wr >= dlLen) wr = 0;
             const float mid = (yl + yr) * 0.5f, side = (yl - yr) * 0.5f * width;
             L[i] = (mid + side) * duck; R[i] = (mid - side) * duck;
@@ -246,13 +288,14 @@ private:
     }
     void reverb (float* L, float* R, int n, const float* p)
     {
-        const float fbk2 = 0.7f + p[0] * 0.28f, damp = p[1] * 0.6f, out = dbToGain (p[5]), w = p[2];
+        const bool freeze = p[8] > 0.5f;
+        const float fbk2 = freeze ? 1.0f : 0.7f + p[0] * 0.28f, damp = freeze ? 0.0f : p[1] * 0.6f, out = dbToGain (p[5]), w = p[2];
         setLowcut (p[3]); setTone (p[4]);
         const float pre = std::min (p[6] * 0.001f * sr, (float) dlLen - 4.0f);
         for (int i = 0; i < n; ++i)
         {
             const float duck = duckGain (L[i], R[i], p[7]);
-            float in = (hp[0].hp (L[i]) + hp[1].hp (R[i])) * 0.5f * 0.03f * 2.0f;
+            float in = freeze ? 0.0f : (hp[0].hp (L[i]) + hp[1].hp (R[i])) * 0.5f * 0.03f * 2.0f;
             if (pre >= 1.0f) { dl[0][(size_t) wr] = in; in = readDl (0, pre); if (++wr >= dlLen) wr = 0; }
             float a = 0, b = 0;
             for (auto& c : comb[0]) a += c.run (in, fbk2, damp);
@@ -290,32 +333,51 @@ private:
     {
         const float at = std::exp (-1.0f / (p[2] * 0.001f * sr)), rl = std::exp (-1.0f / (p[3] * 0.001f * sr));
         const float thr = p[0], ratio = p[1], knee = p[4], mk = dbToGain (p[5]);
-        const bool scHp = p[6] > 21.0f;
+        const bool scHp = p[6] > 21.0f, rms = p[8] > 0.5f; const int src = (int) p[9];
+        const float la = std::min (p[7] * 0.001f * sr, (float) dlLen - 4.0f), rc = std::exp (-1.0f / (0.01f * sr));
         if (scHp) setLowcut (p[6]);
         for (int i = 0; i < n; ++i)
         {
             const float dl0 = scHp ? hp[0].hp (L[i]) : L[i], dr0 = scHp ? hp[1].hp (R[i]) : R[i];
-            const float lv = 20.0f * std::log10 (std::max (std::fabs (dl0), std::fabs (dr0)) + 1e-6f);
+            float det = std::max (std::fabs (dl0), std::fabs (dr0));
+            if (src == 1) det = ctx != nullptr ? ctx->sideLevel : 0.0f;                        // Sidechain-Eingang in FL
+            else if (src >= 2) det = ctx != nullptr ? ctx->layerLevel[std::min (src - 2, NUM_LAYERS - 1)] : 0.0f;
+            if (rms) { compRms = rc * compRms + (1 - rc) * det * det; det = std::sqrt (compRms) * 1.414f; }
+            const float lv = 20.0f * std::log10 (det + 1e-6f);
             float over = lv - thr, red = 0;
             if (knee > 0 && std::fabs (over) < knee * 0.5f) { const float o = over + knee * 0.5f; red = (1 / ratio - 1) * o * o / (2 * knee); }
             else if (over > 0) red = (1 / ratio - 1) * over;
             envDb = red < envDb ? at * envDb + (1 - at) * red : rl * envDb + (1 - rl) * red;
             const float g = dbToGain (envDb) * mk;
-            L[i] *= g; R[i] *= g;
+            if (la >= 1.0f)
+            {
+                // Lookahead: das Signal kommt etwas spaeter als die Erkennung, Spitzen werden sauber gefangen
+                dl[0][(size_t) wr] = L[i]; dl[1][(size_t) wr] = R[i];
+                const float a = readDl (0, la), b = readDl (1, la);
+                if (++wr >= dlLen) wr = 0;
+                L[i] = a * g; R[i] = b * g;
+            }
+            else { L[i] *= g; R[i] *= g; }
         }
     }
     void clipper (float* L, float* R, int n, const float* p)
     {
         const float g = dbToGain (p[0]), ceil = dbToGain (p[1]), s = p[2], out = dbToGain (p[5]);
+        const int area = (int) p[6];
         setLowcut (p[3]); setTone (p[4]);
         for (int i = 0; i < n; ++i)
         {
-            for (int c = 0; c < 2; ++c)
+            float v[2] = { L[i], R[i] };
+            if (area > 0) { const float m = 0.5f * (v[0] + v[1]), sd = 0.5f * (v[0] - v[1]); v[0] = area == 1 ? m : sd; v[1] = area == 1 ? sd : m; }
+            for (int c = 0; c < (area > 0 ? 1 : 2); ++c)
             {
-                const float x = (c ? R[i] : L[i]) * g / ceil;
+                const float x = v[c] * g / ceil;
                 const float y = std::clamp (x, -1.0f, 1.0f) * (1 - s) + softClip (x) * s;
-                (c ? R[i] : L[i]) = post[c].lp (hp[c].hp (y * ceil)) * out;
+                v[c] = post[c].lp (hp[c].hp (y * ceil)) * out;
             }
+            if (area == 1) { L[i] = v[0] + v[1]; R[i] = v[0] - v[1]; }
+            else if (area == 2) { L[i] = v[1] + v[0]; R[i] = v[1] - v[0]; }
+            else { L[i] = v[0]; R[i] = v[1]; }
         }
     }
     void sidechain (float* L, float* R, int n, const float* p)
@@ -373,7 +435,7 @@ private:
     {
         const float amt = p[0], out = dbToGain (p[5]);
         const float rel = std::exp (-1.0f / ((0.25f - 0.2f * p[4]) * sr)), atk = std::exp (-1.0f / (0.004f * sr));
-        xo[0].set (120, sr); xo[1].set (120, sr); xo[2].set (2500, sr); xo[3].set (2500, sr);
+        xo[0].set (p[6], sr); xo[1].set (p[6], sr); xo[2].set (p[7], sr); xo[3].set (p[7], sr);
         for (int i = 0; i < n; ++i)
         {
             float bands[2][3];
@@ -392,8 +454,8 @@ private:
                 ottEnv[k] = lv > ottEnv[k] ? atk * ottEnv[k] + (1 - atk) * lv : rel * ottEnv[k] + (1 - rel) * lv;
                 const float db = 20.0f * std::log10 (ottEnv[k] + 1.0e-5f);
                 float g = 0;
-                if (db > -18.0f) g = (db + 18.0f) * (0.25f - 1.0f);
-                else if (db > -60.0f) g = (-18.0f - db) * 0.45f;
+                if (db > -18.0f) g = (db + 18.0f) * (0.25f - 1.0f) * p[9];       // abwaerts
+                else if (db > -60.0f) g = (-18.0f - db) * 0.45f * p[8];      // aufwaerts
                 const float gain = dbToGain (std::clamp (g, -36.0f, 24.0f) * amt * p[1 + k]);
                 a += bands[0][k] * gain; b += bands[1][k] * gain;
             }
@@ -402,7 +464,7 @@ private:
     }
     void transient (float* L, float* R, int n, const float* p)
     {
-        const float fast = std::exp (-1.0f / (0.0007f * sr)), slow = std::exp (-1.0f / (p[2] * 0.001f * sr)), out = dbToGain (p[5]);
+        const float fast = std::exp (-1.0f / (p[6] * 0.001f * sr)), slow = std::exp (-1.0f / (p[2] * 0.001f * sr)), out = dbToGain (p[5]);
         setLowcut (p[3]);
         for (int i = 0; i < n; ++i)
         {
@@ -453,7 +515,7 @@ private:
             const float m = 0.5f * (a + b), s = 0.5f * (a - b);
             const float low = hp[0].lp (s), high = s - low, highTop = high - post[0].lp (high);
             const float sNew = (high + highTop * (side - 1.0f)) * width;      // Unter der Mono-Grenze bleibt nichts in der Seite
-            L[i] = (m + sNew) * gl * out; R[i] = (m - sNew) * gr * out;
+            L[i] = (m + sNew) * gl * out; R[i] = (m - sNew) * gr * out * (p[6] > 0.5f ? -1.0f : 1.0f);
         }
     }
     /** Allpass-Paar fuer eine 90-Grad-Verschiebung, Grundlage des Bode-Shifters */
@@ -501,11 +563,14 @@ private:
     void rumble (float* L, float* R, int n, const float* p)
     {
         const float fbk2 = 0.78f + p[1] * 0.2f, g = dbToGain (p[3]), out = dbToGain (p[5]);
-        setTone (p[2]); setLowcut (30);
+        setTone (p[2]); setLowcut (p[7]);
+        const float pre = std::min (p[6] * 0.001f * sr, (float) dlLen - 4.0f);
         const float atk = std::exp (-1.0f / (0.002f * sr)), rel = std::exp (-1.0f / (0.12f * sr));
         for (int i = 0; i < n; ++i)
         {
-            const float dry = 0.5f * (L[i] + R[i]), in = dry * 0.06f;
+            const float dry = 0.5f * (L[i] + R[i]);
+            float in = dry * 0.06f;
+            if (pre >= 1.0f) { dl[0][(size_t) wr] = in; in = readDl (0, pre); if (++wr >= dlLen) wr = 0; }
             float a = 0;
             for (auto& c : comb[0]) a += c.run (in, fbk2, 0.3f);
             a = softClip (hp[0].hp (post[0].lp (post[1].lp (a))) * g);
@@ -523,14 +588,15 @@ private:
         if (p[4] != tapeKey) { tapeKey = p[4]; for (int c = 0; c < 2; ++c) eq[c][0].set (Biquad::LOWSHELF, 90, p[4], 0.7f, sr); }
         for (int i = 0; i < n; ++i)
         {
-            lfo += 0.7f / sr; if (lfo >= 1) lfo -= 1;
+            lfo += p[7] / sr; if (lfo >= 1) lfo -= 1;
             ringPh += 11.0f / sr; ringPh -= std::floor (ringPh);
             const float t = (2.0f + p[1] * 3.0f * (1 + std::sin (2 * kPi * lfo)) + p[2] * 0.5f * (1 + std::sin (2 * kPi * ringPh))) * 0.001f * sr;
             dl[0][(size_t) wr] = L[i]; dl[1][(size_t) wr] = R[i];
             const float a = readDl (0, t), b = readDl (1, t);
             if (++wr >= dlLen) wr = 0;
-            L[i] = post[0].lp (eq[0][0].process (softClip (a * dr) * comp)) * out;
-            R[i] = post[1].lp (eq[1][0].process (softClip (b * dr) * comp)) * out;
+            const float hiss = p[6] > 0 ? (noise() - 0.5f) * p[6] * 0.02f : 0.0f;
+            L[i] = post[0].lp (eq[0][0].process (softClip (a * dr) * comp + hiss)) * out;
+            R[i] = post[1].lp (eq[1][0].process (softClip (b * dr) * comp + hiss)) * out;
         }
     }
     /** Rhythmisches Gate im Takt des Hosts */
@@ -539,12 +605,15 @@ private:
         static const unsigned pat[6] = { 0xAAAA, 0xFFFF, 0x9249, 0xB6DB, 0x4444, 0xCCCC };
         static const double rate[4] = { 0.5, 1, 2, 4 };
         if (ctx == nullptr) return;
-        const unsigned bits = pat[(int) p[0]];
+        const int muster = (int) p[0];
+        const unsigned bits = pat[std::min (muster, 5)];
         const float out = dbToGain (p[5]), depth = p[1], soft = std::max (p[2], 0.01f) * 0.02f;
         const double steps = ctx->ppq * 4.0 * rate[(int) p[4]];
         const int st = ((int) std::floor (steps)) & 15;
         const float fr = (float) (steps - std::floor (steps));
-        const float target = ((bits >> st) & 1u) && fr < p[3] ? 1.0f : 0.0f;
+        // Eigenes Muster: 16 gezeichnete Schritte, jeder mit eigener Lautstaerke
+        const float level = muster == 6 ? (curve != nullptr ? curve[st].load (std::memory_order_relaxed) : 1.0f) : ((bits >> st) & 1u) ? 1.0f : 0.0f;
+        const float target = fr < p[3] ? level : 0.0f;
         const float co = std::exp (-1.0f / (soft * sr));
         for (int i = 0; i < n; ++i)
         {
@@ -567,7 +636,8 @@ private:
     float lfo = 0, hold[2] {}, envDb = 0, lastEqKey = 1e30f, duckEnv = 0;
     std::vector<float> dl[2];
     Comb comb[2][8]; AllPass ap[2][4];
-    Svf svf[2]; OnePole hp[2], post[2];
+    Svf svf[2], svf2[2]; OnePole hp[2], post[2];
+    float distEnv = 0, filtEnv = 0, compRms = 0; int crushLeft[2] { 0, 0 };
     Biquad eq[2][3];
     Phaser phaser;
     Forge forge;

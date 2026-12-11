@@ -77,6 +77,15 @@ public:
     std::array<std::atomic<int>, tk::NUM_SLOTS> fxOrder;
     tk::FxCurves fxCurves;                                 // gezeichnete Kurven (Waveshaper, Sidechain), wandern mit ins Preset
     void resetFxCurve (int slot, int type);
+
+    // Kick-Seite: gezeichnete Huellkurven, Kickbass-Rolle, Phasen-Check
+    tk::EnvShapes envShapes;
+    tk::RollSettings roll;
+    std::atomic<int> kickVersion { 0 };
+    /** Setzt die Kurve so, dass sie genau wie die klassischen Regler klingt (Startpunkt beim Umschalten) */
+    void shapeFromClassic (int mode, int layer, int which);
+    /** Korrelation von Topkick und Bass unter 200 Hz in den ersten 60 ms: unter 0 loeschen sie sich teilweise aus */
+    float phaseCheck (int mode, int a, int b);
     void resetFxOrder();
     int fxSlotAt (int pos) const { return fxOrder[(size_t) pos].load (std::memory_order_relaxed); }
     int fxPosition (int slot) const;                       // Position in der Kette, ab 0 innerhalb des Bereichs

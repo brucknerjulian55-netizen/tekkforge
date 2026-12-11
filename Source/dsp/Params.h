@@ -138,14 +138,17 @@ inline const FxP* fxInfo (int type)
 {
     static const FxP none[FX_PARAMS] = {};
     #define TK_SYNC(def) {"Sync",0,1,1,"",def,"Frei|Takt","Tempo"}, {"Teiler",0,13,1,"",8,TK_DIVS}
-    static const FxP dist[FX_PARAMS] = { {"Drive",0,48,1,"dB",18}, {"Art",0,3,1,"",3,"Soft|Hard|Fold|Tekk"}, {"Ton",500,20000,0.35f,"Hz",8000},
-                                         {"Asym",0,1,1,"",0.2f}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Output",-24,12,1,"dB",-6} };
-    static const FxP filt[FX_PARAMS] = { {"Art",0,3,1,"",0,"LP|HP|BP|Notch"}, {"Cutoff",20,20000,0.3f,"Hz",2500}, {"Reso",0,1,1,"",0.2f},
+    static const FxP dist[FX_PARAMS] = { {"Drive",0,48,1,"dB",18}, {"Art",0,9,1,"",3,"Soft|Hard|Fold|Tekk|Tube|Asym|Rectify|Sinus|Bit|Screech"}, {"Ton",500,20000,0.35f,"Hz",8000},
+                                         {"Asym",0,1,1,"",0.2f}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Output",-24,12,1,"dB",-6},
+                                         {"Dynamik",-1,1,1,"",0,nullptr,"Erweitert"}, {"Bereich",0,2,1,"",0,"Stereo|Mitte|Seite"} };
+    static const FxP filt[FX_PARAMS] = { {"Art",0,6,1,"",0,"LP 12|HP 12|BP|Notch|LP 24|HP 24|Peak"}, {"Cutoff",20,20000,0.3f,"Hz",2500}, {"Reso",0,1,1,"",0.2f},
                                          {"Drive",0,24,1,"dB",0}, {"LFO Rate",0.05f,20,0.4f,"Hz",1}, {"LFO Tiefe",0,1,1,"",0},
-                                         TK_SYNC(0) };
+                                         TK_SYNC(0),
+                                         {"Env-Folger",-1,1,1,"",0,nullptr,"Hüllkurve"}, {"Env-Tempo",5,500,0.5f,"ms",60} };
     static const FxP chor[FX_PARAMS] = { {"Rate",0.05f,8,0.4f,"Hz",0.7f}, {"Tiefe",0,1,1,"",0.45f}, {"Delay",3,40,0.6f,"ms",14},
                                          {"Feedback",0,0.9f,1,"",0.1f}, {"Breite",0,1,1,"",0.9f}, {"Lowcut",20,800,0.4f,"Hz",180},
-                                         TK_SYNC(0) };
+                                         TK_SYNC(0),
+                                         {"Stimmen",1,4,1,"",1,"1|2|3|4","Stimmen"} };
     static const FxP flan[FX_PARAMS] = { {"Rate",0.02f,8,0.4f,"Hz",0.25f}, {"Tiefe",0,1,1,"",0.7f}, {"Delay",0.3f,12,0.6f,"ms",2.5f},
                                          {"Feedback",-0.95f,0.95f,1,"",0.6f}, {"Breite",0,1,1,"",0.6f}, {"Lowcut",20,800,0.4f,"Hz",20},
                                          TK_SYNC(0) };
@@ -156,34 +159,45 @@ inline const FxP* fxInfo (int type)
     static const FxP dest[FX_PARAMS] = { {"Drive",0,48,1,"dB",24}, {"Fold",0,1,1,"",0.4f}, {"Crush",0,1,1,"",0.15f},
                                          {"Phaser",0,1,1,"",0.6f}, {"Ph Rate",0.02f,8,0.4f,"Hz",0.6f}, {"Ph Feedb",-0.95f,0.95f,1,"",0.6f} };
     static const FxP crus[FX_PARAMS] = { {"Bits",2,16,1,"bit",8}, {"Downsample",1,40,0.5f,"x",4}, {"Ton",500,20000,0.35f,"Hz",14000},
-                                         {"Dither",0,1,1,"",0}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Output",-24,12,1,"dB",0} };
+                                         {"Dither",0,1,1,"",0}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Output",-24,12,1,"dB",0},
+                                         {"Jitter",0,1,1,"",0,nullptr,"Erweitert"}, {"Stereo-Versatz",0,1,1,"",0,"Aus|An"} };
     static const FxP dela[FX_PARAMS] = { {"Zeit",1,1500,0.4f,"ms",265}, {"Feedback",0,0.95f,1,"",0.4f}, {"Ton",500,20000,0.35f,"Hz",6000},
                                          {"Lowcut",20,2000,0.35f,"Hz",250}, {"Ping-Pong",0,1,1,"",0.7f}, {"Breite",0,1,1,"",1},
-                                         {"Sync",0,1,1,"",1,"Frei|Takt","Takt"}, {"Teiler",0,13,1,"",6,TK_DIVS}, {"Ducking",0,1,1,"",0,nullptr,"Ducking"} };
+                                         {"Sync",0,1,1,"",1,"Frei|Takt","Takt"}, {"Teiler",0,13,1,"",6,TK_DIVS}, {"Ducking",0,1,1,"",0,nullptr,"Ducking"},
+                                         {"Wow",0,1,1,"",0,nullptr,"Charakter"}, {"Drive",0,24,1,"dB",0}, {"Versatz R",0,30,1,"ms",0} };
     static const FxP reve[FX_PARAMS] = { {"Größe",0,1,1,"",0.6f}, {"Dämpfung",0,1,1,"",0.45f}, {"Breite",0,1,1,"",1},
                                          {"Lowcut",20,2000,0.35f,"Hz",300}, {"Ton",500,20000,0.35f,"Hz",9000}, {"Output",-24,12,1,"dB",0},
-                                         {"Pre-Delay",0,200,0.6f,"ms",10,nullptr,"Raum"}, {"Ducking",0,1,1,"",0,nullptr,"Ducking"} };
+                                         {"Pre-Delay",0,200,0.6f,"ms",10,nullptr,"Raum"}, {"Ducking",0,1,1,"",0,nullptr,"Ducking"},
+                                         {"Freeze",0,1,1,"",0,"Aus|An","Freeze"} };
     #define TK_EQB(n, kind, hz) {"An",0,1,1,"",0,"Aus|An","Band " n}, {"Form",0,7,1,"",kind,TK_EQKINDS}, {"Frequenz",20,20000,0.3f,"Hz",hz}, {"Gain",-30,30,1,"dB",0}, {"Q",0.1f,18,0.4f,"",1}
     static const FxP equa[FX_PARAMS] = { TK_EQB("1",1,60), TK_EQB("2",0,180), TK_EQB("3",0,500), TK_EQB("4",0,1500), TK_EQB("5",0,4500), TK_EQB("6",2,12000),
                                          {"Cut-Flanke",0,2,1,"",1,"12 dB|24 dB|48 dB","Ausgang"}, {"Output",-24,12,1,"dB",0} };
     static const FxP comp[FX_PARAMS] = { {"Schwelle",-48,0,1,"dB",-18}, {"Ratio",1,20,0.5f,":1",4}, {"Attack",0.1f,100,0.4f,"ms",5},
                                          {"Release",10,800,0.4f,"ms",120}, {"Knee",0,12,1,"dB",3}, {"Makeup",-12,24,1,"dB",4},
-                                         {"SC Hochpass",20,500,0.4f,"Hz",20,nullptr,"Detektor"} };
+                                         {"SC Hochpass",20,500,0.4f,"Hz",20,nullptr,"Detektor"},
+                                         {"Lookahead",0,5,1,"ms",0}, {"Erkennung",0,1,1,"",0,"Peak|RMS"}, {"Sidechain",0,4,1,"",0,"Intern|Extern|Ebene 1|Ebene 2|Ebene 3"} };
     static const FxP clip[FX_PARAMS] = { {"Drive",0,36,1,"dB",6}, {"Decke",-24,0,1,"dB",-1}, {"Weich",0,1,1,"",0.2f},
-                                         {"Lowcut",20,800,0.4f,"Hz",20}, {"Ton",500,20000,0.35f,"Hz",20000}, {"Output",-24,12,1,"dB",0} };
+                                         {"Lowcut",20,800,0.4f,"Hz",20}, {"Ton",500,20000,0.35f,"Hz",20000}, {"Output",-24,12,1,"dB",0},
+                                         {"Bereich",0,2,1,"",0,"Stereo|Mitte|Seite","Erweitert"} };
     static const FxP side[FX_PARAMS] = { {"Quelle",0,6,1,"",0,"Takt|Note|Audio|Link|Ebene 1|Ebene 2|Ebene 3"}, {"Tiefe",0,1,1,"",0.85f}, {"Attack",0.1f,30,0.5f,"ms",1},
                                          {"Länge",10,600,0.5f,"ms",180}, {"Bis Freq",60,20000,0.35f,"Hz",20000}, {"Pegel",0,1,1,"",0.1f},
                                          {"Form",0,1,1,"",0,"Klassisch|Gezeichnet","Kurve"}, {"Takt-Länge",0,13,1,"",8,TK_DIVS} };
-    static const FxP ott[FX_PARAMS]  = { {"Menge",0,1,1,"",0.4f}, {"Tief",0,1,1,"",0.7f}, {"Mitte",0,1,1,"",0.7f}, {"Hoch",0,1,1,"",0.7f}, {"Tempo",0,1,1,"",0.5f}, {"Output",-24,12,1,"dB",0} };
-    static const FxP tran[FX_PARAMS] = { {"Anschlag",-1,1,1,"",0.4f}, {"Ausklang",-1,1,1,"",0}, {"Tempo",1,40,0.5f,"ms",8}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Soft Clip",0,1,1,"",0}, {"Output",-24,12,1,"dB",0} };
+    static const FxP ott[FX_PARAMS]  = { {"Menge",0,1,1,"",0.4f}, {"Tief",0,1,1,"",0.7f}, {"Mitte",0,1,1,"",0.7f}, {"Hoch",0,1,1,"",0.7f}, {"Tempo",0,1,1,"",0.5f}, {"Output",-24,12,1,"dB",0},
+                                         {"Trennung tief",40,1000,0.4f,"Hz",120,nullptr,"Bänder"}, {"Trennung hoch",1000,12000,0.4f,"Hz",2500}, {"Aufwärts",0,1,1,"",1,nullptr,"Richtung"}, {"Abwärts",0,1,1,"",1} };
+    static const FxP tran[FX_PARAMS] = { {"Anschlag",-1,1,1,"",0.4f}, {"Ausklang",-1,1,1,"",0}, {"Tempo",1,40,0.5f,"ms",8}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Soft Clip",0,1,1,"",0}, {"Output",-24,12,1,"dB",0},
+                                         {"Anschlag-Tempo",0.1f,10,0.5f,"ms",0.7f,nullptr,"Erkennung"} };
     static const FxP wave[FX_PARAMS] = { {"Kurve",0,5,1,"",0,"Sinus|Stufe|Exp|Spitz|Chebyshev|Hart"}, {"Drive",0,36,1,"dB",12}, {"Bias",-1,1,1,"",0}, {"Ton",500,20000,0.35f,"Hz",14000}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Output",-24,12,1,"dB",-6},
                                          {"Gezeichnet",0,1,1,"",0,"Aus|An","Kurve"}, {"Symmetrisch",0,1,1,"",1,"Aus|An"} };
-    static const FxP ster[FX_PARAMS] = { {"Breite",0,2,1,"",1}, {"Mono bis",20,500,0.4f,"Hz",120}, {"Haas",0,30,1,"ms",0}, {"Balance",-1,1,1,"",0}, {"Seite Hoch",-12,12,1,"dB",0}, {"Output",-24,12,1,"dB",0} };
+    static const FxP ster[FX_PARAMS] = { {"Breite",0,2,1,"",1}, {"Mono bis",20,500,0.4f,"Hz",120}, {"Haas",0,30,1,"ms",0}, {"Balance",-1,1,1,"",0}, {"Seite Hoch",-12,12,1,"dB",0}, {"Output",-24,12,1,"dB",0},
+                                         {"Phase R",0,1,1,"",0,"Normal|Gedreht","Erweitert"} };
     static const FxP shif[FX_PARAMS] = { {"Shift",-2000,2000,1,"Hz",30}, {"Spreizung",0,1,1,"",0}, {"Feedback",0,0.9f,1,"",0}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Ton",500,20000,0.35f,"Hz",20000}, {"Output",-24,12,1,"dB",0} };
-    static const FxP ring[FX_PARAMS] = { {"Frequenz",1,5000,0.3f,"Hz",220}, {"Form",0,1,1,"",0}, {"LFO Tiefe",0,1,1,"",0}, {"LFO Rate",0.05f,20,0.4f,"Hz",1}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Output",-24,12,1,"dB",0} };
-    static const FxP rumb[FX_PARAMS] = { {"Pegel",0,1,1,"",0.5f}, {"Größe",0,1,1,"",0.7f}, {"Tiefpass",80,600,0.4f,"Hz",220}, {"Drive",0,30,1,"dB",12}, {"Ducking",0,1,1,"",0.8f}, {"Output",-24,12,1,"dB",0} };
-    static const FxP tape[FX_PARAMS] = { {"Sättigung",0,1,1,"",0.4f}, {"Wow",0,1,1,"",0.1f}, {"Flutter",0,1,1,"",0.1f}, {"Höhen",1000,20000,0.35f,"Hz",12000}, {"Bass",-6,6,1,"dB",1}, {"Output",-24,12,1,"dB",0} };
-    static const FxP gate[FX_PARAMS] = { {"Muster",0,5,1,"",0,"1/8|1/16|Tresillo|Gallop|Off|Stotter"}, {"Tiefe",0,1,1,"",1}, {"Weich",0,1,1,"",0.15f}, {"Länge",0.1f,1,1,"",0.6f}, {"Takt",0,3,1,"",1,"1/2|1/1|2x|4x"}, {"Output",-24,12,1,"dB",0} };
+    static const FxP ring[FX_PARAMS] = { {"Frequenz",1,5000,0.3f,"Hz",220}, {"Form",0,1,1,"",0}, {"LFO Tiefe",0,1,1,"",0}, {"LFO Rate",0.05f,20,0.4f,"Hz",1}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Output",-24,12,1,"dB",0},
+                                         TK_SYNC(0) };
+    static const FxP rumb[FX_PARAMS] = { {"Pegel",0,1,1,"",0.5f}, {"Größe",0,1,1,"",0.7f}, {"Tiefpass",80,600,0.4f,"Hz",220}, {"Drive",0,30,1,"dB",12}, {"Ducking",0,1,1,"",0.8f}, {"Output",-24,12,1,"dB",0},
+                                         {"Pre-Delay",0,100,0.6f,"ms",0,nullptr,"Erweitert"}, {"Lowcut",20,200,0.4f,"Hz",30} };
+    static const FxP tape[FX_PARAMS] = { {"Sättigung",0,1,1,"",0.4f}, {"Wow",0,1,1,"",0.1f}, {"Flutter",0,1,1,"",0.1f}, {"Höhen",1000,20000,0.35f,"Hz",12000}, {"Bass",-6,6,1,"dB",1}, {"Output",-24,12,1,"dB",0},
+                                         {"Rauschen",0,1,1,"",0,nullptr,"Charakter"}, {"Wow-Tempo",0.1f,3,0.5f,"Hz",0.7f} };
+    static const FxP gate[FX_PARAMS] = { {"Muster",0,6,1,"",0,"1/8|1/16|Tresillo|Gallop|Off|Stotter|Eigenes"}, {"Tiefe",0,1,1,"",1}, {"Weich",0,1,1,"",0.15f}, {"Länge",0.1f,1,1,"",0.6f}, {"Takt",0,3,1,"",1,"1/2|1/1|2x|4x"}, {"Output",-24,12,1,"dB",0} };
     #define TK_FB(n, sat) {"Art",0,12,1,"",sat,TK_SATS,"Band " n}, {"Drive",0,36,1,"dB",6}, {"Dynamik",-1,1,1,"",0}, {"Mix",0,1,1,"",1}, {"Pegel",-24,12,1,"dB",0}
     static const FxP forg[FX_PARAMS] = { {"Bänder",1,5,1,"",3,"1|2|3|4|5","Bänder"}, {"Trennung 1",30,18000,0.3f,"Hz",120}, {"Trennung 2",30,18000,0.3f,"Hz",1000},
                                          {"Trennung 3",30,18000,0.3f,"Hz",5000}, {"Trennung 4",30,18000,0.3f,"Hz",12000}, {"Auto-Gain",0,1,1,"",1,"Aus|An","Ausgang"}, {"Output",-24,12,1,"dB",0},

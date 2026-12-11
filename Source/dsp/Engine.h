@@ -117,6 +117,50 @@ struct ModState
     }
 };
 
+// ---------------- Gezeichnete Huellkurven wie in Kick 3 -------------------------
+constexpr int ENV_NODES = 10;
+/** Punkte mit Biegung je Abschnitt. x und y von 0 bis 1, der erste Punkt liegt bei x = 0, der letzte bei x = 1. */
+struct EnvShape
+{
+    std::atomic<int> on { 0 }, count { 2 };
+    std::atomic<float> x[ENV_NODES], y[ENV_NODES], c[ENV_NODES];
+    EnvShape() { for (int i = 0; i < ENV_NODES; ++i) { x[i].store (i == 0 ? 0.0f : 1.0f); y[i].store (i == 0 ? 1.0f : 0.0f); c[i].store (0.0f); } }
+    static float bend (float u, float c)
+    {
+        if (std::fabs (c) < 0.01f) return u;
+        const float k = c * 8.0f;
+        return (std::exp (k * u) - 1.0f) / (std::exp (k) - 1.0f);
+    }
+    float eval (float t) const
+    {
+        const int n = std::clamp (count.load (std::memory_order_relaxed), 2, ENV_NODES);
+        t = std::clamp (t, 0.0f, 1.0f);
+        for (int i = 0; i < n - 1; ++i)
+        {
+            const float x0 = x[i].load (std::memory_order_relaxed), x1 = x[i + 1].load (std::memory_order_relaxed);
+            if (t <= x1 || i == n - 2)
+            {
+                const float u = x1 > x0 ? std::clamp ((t - x0) / (x1 - x0), 0.0f, 1.0f) : 1.0f;
+                const float y0 = y[i].load (std::memory_order_relaxed), y1 = y[i + 1].load (std::memory_order_relaxed);
+                return y0 + (y1 - y0) * bend (u, c[i].load (std::memory_order_relaxed));
+            }
+        }
+        return y[n - 1].load (std::memory_order_relaxed);
+    }
+    void set (const std::vector<std::array<float, 3>>& pts)
+    {
+        const int n = std::clamp ((int) pts.size(), 2, ENV_NODES);
+        for (int i = 0; i < n; ++i) { x[i].store (pts[(size_t) i][0]); y[i].store (pts[(size_t) i][1]); c[i].store (pts[(size_t) i][2]); }
+        count.store (n);
+    }
+};
+/** Je Modus und Ebene zwei Kurven: 0 = Tonhoehe, 1 = Lautstaerke */
+using EnvShapes = std::array<EnvShape, NUM_MODES * NUM_LAYERS * 2>;
+constexpr int envShapeIndex (int mode, int layer, int which) { return (mode * NUM_LAYERS + layer) * 2 + which; }
+
+/** Kickbass-Rolle: Solange die Note gehalten wird, startet eine Ebene im Takt neu. */
+struct RollSettings { std::atomic<int> on { 0 }, layer { 1 }, rate { 2 }; };
+
 class Voice
 {
 public:
@@ -133,6 +177,7 @@ public:
         note = midiNote; playedNote = played; vel = velocity; age = order;
         delay = delaySamples; fade = 1; rng = seed | 1u;
         mod.noteOn (values);
+        beats = 0; rollStep = 0;
         const float* p = values + modeParam (mode, 0);
         for (int l = 0; l < NUM_LAYERS; ++l)
         {
@@ -144,6 +189,14 @@ public:
         }
     }
     void release() { if (! active) return; heldDown = false; mod.noteOff(); }
+    const EnvShapes* shapes = nullptr; int modeNow = 0;
+    double beats = 0; int rollStep = 0; bool rollHold = false;
+    /** Ebene neu anschlagen (Rolle): Huellkurven und Sample von vorn, Phase und Filter laufen weiter */
+    void retrigger (int l)
+    {
+        auto& y = lay[l];
+        y.t = 0; y.tail = 0; y.released = false; y.alive = true; y.smpPos = -1.0; y.smpDone = false; y.relLevel = 1; y.relSmp = 1;
+    }
     void steal() { stolen = true; }
 
     /** out[Ebene][Kanal]. Parameter stehen in pv. smp zeigt auf die drei Samples dieses Modus. */
@@ -163,11 +216,15 @@ public:
             if (! y.alive) continue;
             const float* q = pv + Y (l, 0);
             const bool silent = q[LY_MUTE] > 0.5f || (anySolo && q[LY_SOLO] < 0.5f) || q[LY_LVL] + q[LY_SUB] <= 0.0f;
-            renderLayer (y, q, smp != nullptr ? smp[l] : nullptr, out[l][0], out[l][1], startAt, n, sr, keyHz (q, baseHz), velGain, silent, stealC, fadeEnd);
+            const EnvShape* ps = shapes != nullptr ? &(*shapes)[(size_t) envShapeIndex (modeNow, l, 0)] : nullptr;
+            const EnvShape* as = shapes != nullptr ? &(*shapes)[(size_t) envShapeIndex (modeNow, l, 1)] : nullptr;
+            renderLayer (y, q, smp != nullptr ? smp[l] : nullptr, out[l][0], out[l][1], startAt, n, sr, keyHz (q, baseHz), velGain, silent, stealC, fadeEnd,
+                         ps != nullptr && ps->on.load (std::memory_order_relaxed) ? ps : nullptr, as != nullptr && as->on.load (std::memory_order_relaxed) ? as : nullptr);
             any = any || y.alive;
         }
         fade = fadeEnd;
         if (stolen && fade < 0.001f) any = false;
+        else if (rollHold && heldDown) any = true;     // Rolle: Note bleibt wach, auch wenn die Ebene gerade still ist
         active = any;
     }
 
@@ -193,7 +250,8 @@ private:
         Biquad pre[2];
     };
 
-    void renderLayer (Layer& y, const float* q, const SampleData* s, float* L, float* R, int from, int n, float sr, float root, float velGain, bool silent, float stealC, float& fadeOut)
+    void renderLayer (Layer& y, const float* q, const SampleData* s, float* L, float* R, int from, int n, float sr, float root, float velGain, bool silent, float stealC, float& fadeOut,
+                      const EnvShape* pShape = nullptr, const EnvShape* aShape = nullptr)
     {
         const bool holdMode = q[LY_HOLD] > 0.5f;
         if (! heldDown && holdMode && ! y.released) { y.released = true; y.relLevel = y.lastEnv; y.relSmp = 1; }
@@ -260,13 +318,15 @@ private:
             }
             float env;
             if (y.released) { y.relLevel *= relC; env = y.relLevel; }
+            else if (aShape != nullptr) env = aShape->eval (tf / (tA + tD));       // gezeichnet: ueber Attack + Laenge, danach der letzte Punkt
             else if (tf < tA) env = tf / tA;
             else if (tf < tA + tD) { const float x = (tf - tA) / tD; env = sus + (1.0f - sus) * std::pow (1.0f - x, aC); }
             else env = sus;
             y.lastEnv = env;
 
             float semis = 0;
-            if (pAmt != 0.0f && tf < pT) semis = pAmt * std::pow (1.0f - tf / pT, pC);
+            if (pShape != nullptr) semis = pAmt * pShape->eval (tf / std::max (pT, 1.0f));
+            else if (pAmt != 0.0f && tf < pT) semis = pAmt * std::pow (1.0f - tf / pT, pC);
             float bend = semis != 0.0f ? std::pow (2.0f, semis / 12.0f) : 1.0f;
             if (glide != 0.0f) bend *= std::pow (2.0f, glide * std::min (tf / tD, 1.0f) / 12.0f);   // Tail Pitch ueber die Laenge
             const float freq = root * bend;
@@ -380,7 +440,7 @@ private:
             }
             ++y.t;
 
-            bool ended = y.released ? y.relLevel < 0.0003f : (! holdMode || sus <= 0.0f) && tf >= tA + tD;
+            bool ended = y.released ? y.relLevel < 0.0003f : (aShape != nullptr ? env < 0.0003f : (! holdMode || sus <= 0.0f)) && tf >= tA + tD;
             if (ended && freeLen && ! y.smpDone && y.relSmp > 0.0003f) ended = false;
             if (ended && ++y.tail > (int) (0.05f * sr)) { y.alive = false; break; }
         }
@@ -399,7 +459,9 @@ class Engine
 public:
     Curves* curves = nullptr;
     const std::atomic<int>* fxOrder = nullptr;
-    const FxCurves* fxCurves = nullptr;        // gezeichnete Kurven der Slots   // Reihenfolge der FX-Kette je Bereich, NUM_SLOTS Eintraege; nullptr = Slotnummer
+    const FxCurves* fxCurves = nullptr;        // gezeichnete Kurven der Slots
+    const EnvShapes* envShapes = nullptr;      // gezeichnete Huellkurven der Ebenen
+    const RollSettings* roll = nullptr;   // Reihenfolge der FX-Kette je Bereich, NUM_SLOTS Eintraege; nullptr = Slotnummer
     int slotAt (int pos) const
     {
         if (fxOrder == nullptr) return pos;
@@ -410,6 +472,7 @@ public:
     const std::atomic<const SampleData*>* samples = nullptr;           // sampleSlot (Modus, Ebene)
     std::atomic<float> sideLevel { 0.0f };                             // Pegel am Sidechain-Eingang
     std::atomic<float> lfoPos[NUM_LFOS];
+    std::atomic<double> lfoBeat { -1.0 };     // Taktposition der FX (fuer die Gate-Anzeige)
     std::atomic<float> sourceView[NUM_SOURCES];                        // aktueller Wert jeder Quelle
 
     Engine()
@@ -528,9 +591,19 @@ private:
             for (int l = 0; l < NUM_LAYERS; ++l) smp[l] = samples[sampleSlot (mode, l)].load (std::memory_order_acquire);
 
         Voice* lead = nullptr;
+        const bool rollOn = roll != nullptr && roll->on.load (std::memory_order_relaxed) != 0;
+        const double rollBeats = rollOn ? fxDivBeats (roll->rate.load (std::memory_order_relaxed)) : 1.0;
         for (auto& v : voices)
         {
             if (! v.active) continue;
+            v.shapes = envShapes; v.modeNow = mode; v.rollHold = rollOn;
+            if (rollOn && v.heldDown && ! v.stolen)
+            {
+                // Rolle: gezaehlt ab dem Anschlag der Note, darum laeuft sie auch bei gestopptem Projekt
+                v.beats += (double) c / sr * bpm / 60.0;
+                const int step = (int) std::floor (v.beats / rollBeats + 1e-6);
+                if (step > v.rollStep) { v.rollStep = step; v.retrigger (std::clamp (roll->layer.load (std::memory_order_relaxed), 0, NUM_LAYERS - 1)); }
+            }
             v.mod.update (values, curves, c, sr, bpm, ppq);
             std::copy (values + modeBase, values + modeBase + M_COUNT, v.pv);
             for (int i = 0; i < count; ++i)
@@ -561,6 +634,7 @@ private:
         // Takt fuer den Sidechain: laeuft auch bei gestopptem Transport weiter
         freePpq += (double) c / sr * bpm / 60.0;
         fxCtx.ppq = ppq >= 0 ? ppq : freePpq;
+        lfoBeat.store (fxCtx.ppq, std::memory_order_relaxed);
         fxCtx.sideLevel = sideLevel.load (std::memory_order_relaxed);
         fxCtx.bpm = bpm;
         for (size_t i = 0; i < slots.size(); ++i) { slots[i].ctx = &fxCtx; slots[i].curve = fxCurves != nullptr ? (*fxCurves)[i].data() : nullptr; }
