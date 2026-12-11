@@ -146,7 +146,7 @@ struct AllPass
 };
 
 /** Was der Sidechain-Effekt pro Rechenschritt von aussen braucht. */
-struct FxContext { double ppq = 0; int notes = 0; float sideLevel = 0; };
+struct FxContext { double ppq = 0, bpm = 170; int notes = 0; float sideLevel = 0; };
 
 class FxSlot
 {
@@ -189,7 +189,7 @@ public:
         }
         for (auto& x : xo) x.reset();
         for (auto& e : ottEnv) e = 0;
-        tFast = tSlow = 0; tapeKey = 1.0e9f; ringPh = 0; gateNow = 1;
+        tFast = tSlow = 0; duckEnv = 0; tapeKey = 1.0e9f; ringPh = 0; gateNow = 1;
         std::memset (shiftZ, 0, sizeof shiftZ); shiftPh[0] = shiftPh[1] = 0; shiftFb[0] = shiftFb[1] = 0;
         duckTime = 1.0e6f; lastBeat = -1.0e9; lastNotes = -1; sideOver = false;
         phaser.reset(); wr = 0; lfo = 0; holdCount = 0; envDb = 0; lastEqKey = 1e30f;
@@ -211,6 +211,14 @@ public:
         float dryL[MAX_CHUNK], dryR[MAX_CHUNK];
         std::memcpy (dryL, L, sizeof (float) * (size_t) n);
         std::memcpy (dryR, R, sizeof (float) * (size_t) n);
+
+        // Tempo-Sync: Rate in Hz aus dem Takt-Teiler
+        const auto synced = [&] (int rateIdx, int syncIdx)
+        {
+            if (p[syncIdx] > 0.5f && ctx != nullptr) p[rateIdx] = (float) (ctx->bpm / 60.0 / fxDivBeats ((int) p[syncIdx + 1]));
+        };
+        if (type == FX_FILTER) synced (4, 6);
+        if (type == FX_CHORUS || type == FX_FLANGER || type == FX_PHASER) synced (0, 6);
 
         switch (type)
         {
@@ -340,9 +348,12 @@ private:
     void delay (float* L, float* R, int n, const float* p)
     {
         setLowcut (p[3]); setTone (p[2]);
-        const float t = std::min (p[0] * 0.001f * sr, (float) dlLen - 4.0f), pp = p[4], width = p[5];
+        float ms = p[0];
+        if (p[6] > 0.5f && ctx != nullptr) ms = (float) (fxDivBeats ((int) p[7]) * 60000.0 / std::max (20.0, ctx->bpm));
+        const float t = std::clamp (ms * 0.001f * sr, 1.0f, (float) dlLen - 4.0f), pp = p[4], width = p[5];
         for (int i = 0; i < n; ++i)
         {
+            const float duck = duckGain (L[i], R[i], p[8]);
             const float yl = readDl (0, t), yr = readDl (1, t);
             const float inL = post[0].lp (hp[0].hp (L[i])), inR = post[1].lp (hp[1].hp (R[i]));
             const float m = (inL + inR) * 0.5f;
@@ -350,16 +361,19 @@ private:
             dl[1][(size_t) wr] = (inR * (1 - pp)) + softClip (((1 - pp) * yr + pp * yl) * p[1]);
             if (++wr >= dlLen) wr = 0;
             const float mid = (yl + yr) * 0.5f, side = (yl - yr) * 0.5f * width;
-            L[i] = mid + side; R[i] = mid - side;
+            L[i] = (mid + side) * duck; R[i] = (mid - side) * duck;
         }
     }
     void reverb (float* L, float* R, int n, const float* p)
     {
         const float fbk2 = 0.7f + p[0] * 0.28f, damp = p[1] * 0.6f, out = dbToGain (p[5]), w = p[2];
         setLowcut (p[3]); setTone (p[4]);
+        const float pre = std::min (p[6] * 0.001f * sr, (float) dlLen - 4.0f);
         for (int i = 0; i < n; ++i)
         {
-            const float in = (hp[0].hp (L[i]) + hp[1].hp (R[i])) * 0.5f * 0.03f * 2.0f;
+            const float duck = duckGain (L[i], R[i], p[7]);
+            float in = (hp[0].hp (L[i]) + hp[1].hp (R[i])) * 0.5f * 0.03f * 2.0f;
+            if (pre >= 1.0f) { dl[0][(size_t) wr] = in; in = readDl (0, pre); if (++wr >= dlLen) wr = 0; }
             float a = 0, b = 0;
             for (auto& c : comb[0]) a += c.run (in, fbk2, damp);
             for (auto& c : comb[1]) b += c.run (in, fbk2, damp);
@@ -367,8 +381,17 @@ private:
             for (auto& x : ap[1]) b = x.run (b);
             a = post[0].lp (a); b = post[1].lp (b);
             const float mid = (a + b) * 0.5f, side = (a - b) * 0.5f * w;
-            L[i] = (mid + side) * out; R[i] = (mid - side) * out;
+            L[i] = (mid + side) * out * duck; R[i] = (mid - side) * out * duck;
         }
+    }
+    /** Ducking fuer Hall und Delay: Solange das trockene Signal laut ist, wird der Effekt leiser. */
+    float duckGain (float l, float r, float amount)
+    {
+        if (amount <= 0.0f) return 1.0f;
+        const float lv = std::max (std::fabs (l), std::fabs (r));
+        const float atk = std::exp (-1.0f / (0.003f * sr)), rel = std::exp (-1.0f / (0.18f * sr));
+        duckEnv = lv > duckEnv ? atk * duckEnv + (1 - atk) * lv : rel * duckEnv + (1 - rel) * lv;
+        return 1.0f - amount * std::min (1.0f, duckEnv * 3.0f);
     }
     void equalizer (float* L, float* R, int n, const float* p)
     {
@@ -390,9 +413,12 @@ private:
     {
         const float at = std::exp (-1.0f / (p[2] * 0.001f * sr)), rl = std::exp (-1.0f / (p[3] * 0.001f * sr));
         const float thr = p[0], ratio = p[1], knee = p[4], mk = dbToGain (p[5]);
+        const bool scHp = p[6] > 21.0f;
+        if (scHp) setLowcut (p[6]);
         for (int i = 0; i < n; ++i)
         {
-            const float lv = 20.0f * std::log10 (std::max (std::fabs (L[i]), std::fabs (R[i])) + 1e-6f);
+            const float dl0 = scHp ? hp[0].hp (L[i]) : L[i], dr0 = scHp ? hp[1].hp (R[i]) : R[i];
+            const float lv = 20.0f * std::log10 (std::max (std::fabs (dl0), std::fabs (dr0)) + 1e-6f);
             float over = lv - thr, red = 0;
             if (knee > 0 && std::fabs (over) < knee * 0.5f) { const float o = over + knee * 0.5f; red = (1 / ratio - 1) * o * o / (2 * knee); }
             else if (over > 0) red = (1 / ratio - 1) * over;
@@ -644,7 +670,7 @@ private:
     bool sideOver = false;
     int lastType = 0, dlLen = 1, wr = 0;
     unsigned holdCount = 0, rng = 0x9e3779b9u;
-    float lfo = 0, hold[2] {}, envDb = 0, lastEqKey = 1e30f;
+    float lfo = 0, hold[2] {}, envDb = 0, lastEqKey = 1e30f, duckEnv = 0;
     std::vector<float> dl[2];
     Comb comb[2][8]; AllPass ap[2][4];
     Svf svf[2]; OnePole hp[2], post[2];

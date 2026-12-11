@@ -49,6 +49,6 @@ private:
     int lastPreviewNote = -1;
     bool auditionDue = false; juce::uint32 auditionAt = 0;
     std::unique_ptr<Preview> preview;
-    int pageIndex = 0, lastMode = -1, lastSample = -1, lastTheme = -1;
+    int pageIndex = 0, lastFx = -1, lastMode = -1, lastSample = -1, lastTheme = -1;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TekkforgeEditor)
 };

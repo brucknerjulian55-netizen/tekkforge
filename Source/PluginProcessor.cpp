@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <set>
 using namespace tk;
 
 static juce::String toJ (const std::string& s) { return juce::String::fromUTF8 (s.c_str()); }
@@ -75,6 +76,8 @@ TekkforgeProcessor::TekkforgeProcessor()
     for (auto& m : modView) m.store (0.0f);
     for (auto& s : scope) s.store (0.0f);
     for (int l = 0; l < NUM_LFOS; ++l) shapeLane (l, 3);
+    resetFxOrder();
+    engine.fxOrder = fxOrder.data();
     engine.curves = &curves;
     engine.modView = &modView;
     engine.samples = samples;
@@ -157,6 +160,99 @@ void TekkforgeProcessor::shapeLane (int lane, int shape)
     }
 }
 
+// ---------------- FX-Kette ------------------------------------------------------
+void TekkforgeProcessor::resetFxOrder()
+{
+    for (int i = 0; i < NUM_SLOTS; ++i) fxOrder[(size_t) i].store (i);
+    ++fxVersion;
+}
+int TekkforgeProcessor::fxPosition (int slot) const
+{
+    const int sc = scopeOf (slot), first = scopeFirst (sc);
+    int pos = 0;
+    for (int i = first; i < first + scopeCount (sc); ++i)
+    {
+        const int s = fxSlotAt (i);
+        if (s == slot) return pos;
+        if ((int) rawValue (slotParam (s, S_TYPE)) != FX_OFF) ++pos;
+    }
+    return pos;
+}
+std::vector<int> TekkforgeProcessor::fxChain (int scope) const
+{
+    std::vector<int> v;
+    const int first = scopeFirst (scope);
+    for (int i = first; i < first + scopeCount (scope); ++i)
+        if (const int s = fxSlotAt (i); (int) rawValue (slotParam (s, S_TYPE)) != FX_OFF) v.push_back (s);
+    return v;
+}
+void TekkforgeProcessor::moveFx (int slot, int toIndex)
+{
+    // Neue Reihenfolge: benutzte Slots in der gewuenschten Folge, danach die leeren
+    const int sc = scopeOf (slot), first = scopeFirst (sc), count = scopeCount (sc);
+    auto used = fxChain (sc);
+    used.erase (std::remove (used.begin(), used.end(), slot), used.end());
+    if ((int) rawValue (slotParam (slot, S_TYPE)) != FX_OFF)
+        used.insert (used.begin() + juce::jlimit (0, (int) used.size(), toIndex), slot);
+    std::vector<int> all (used);
+    for (int i = first; i < first + count; ++i)
+        if (const int s = fxSlotAt (i); std::find (all.begin(), all.end(), s) == all.end()) all.push_back (s);
+    for (int i = 0; i < count; ++i) fxOrder[(size_t) (first + i)].store (all[(size_t) i]);
+    ++fxVersion;
+}
+static void setParamReal (juce::RangedAudioParameter* p, float real)
+{
+    p->beginChangeGesture(); p->setValueNotifyingHost (p->convertTo0to1 (real)); p->endChangeGesture();
+}
+void TekkforgeProcessor::disconnectTargets (int first, int last)
+{
+    for (int m = 0; m < NUM_MODS; ++m)
+        if (const int t = (int) rawValue (modSlot (m, MD_TARGET)); t >= first && t <= last) disconnect (m);
+}
+void TekkforgeProcessor::setFxType (int slot, int type)
+{
+    disconnectTargets (slotParam (slot, S_P1), slotParam (slot, S_P1 + FX_PARAMS - 1));
+    setParamReal (param (slotParam (slot, S_TYPE)), (float) type);
+    setParamReal (param (slotParam (slot, S_ON)), 1.0f);
+    const FxP* info = fxInfo (type);
+    for (int k = 0; k < FX_PARAMS; ++k) setParamReal (param (slotParam (slot, S_P1 + k)), fxNorm (info[k], info[k].def));
+    setParamReal (param (slotParam (slot, S_MIX)), fxDefaultMix (type));
+    ++fxVersion;
+}
+int TekkforgeProcessor::addFx (int scope, int type, int atIndex)
+{
+    const int first = scopeFirst (scope);
+    for (int i = first; i < first + scopeCount (scope); ++i)
+        if (const int s = fxSlotAt (i); (int) rawValue (slotParam (s, S_TYPE)) == FX_OFF)
+        {
+            const int end = (int) fxChain (scope).size();
+            setFxType (s, type);
+            moveFx (s, atIndex < 0 ? end : atIndex);
+            return s;
+        }
+    return -1;
+}
+void TekkforgeProcessor::removeFx (int slot)
+{
+    disconnectTargets (slotParam (slot, 0), slotParam (slot, S_COUNT - 1));
+    setFxType (slot, FX_OFF);
+    moveFx (slot, 0);
+}
+int TekkforgeProcessor::duplicateFx (int slot)
+{
+    const int type = (int) rawValue (slotParam (slot, S_TYPE));
+    if (type == FX_OFF) return -1;
+    const int s = addFx (scopeOf (slot), type, fxPosition (slot) + 1);
+    if (s < 0) return -1;
+    for (int k = 0; k < S_COUNT; ++k)
+    {
+        auto* p = param (slotParam (s, k));
+        p->beginChangeGesture(); p->setValueNotifyingHost (param (slotParam (slot, k))->getValue()); p->endChangeGesture();
+    }
+    ++fxVersion;
+    return s;
+}
+
 juce::String TekkforgeProcessor::targetName (int index) const
 {
     if (index < 0 || index >= NUM_PARAMS) return juce::String::fromUTF8 ("Kein Ziel");
@@ -164,7 +260,8 @@ juce::String TekkforgeProcessor::targetName (int index) const
     {
         const int slot = (index - SLOT_BASE) / S_COUNT, k = (index - SLOT_BASE) % S_COUNT;
         const int type = raw[(size_t) slotParam (slot, S_TYPE)] != nullptr ? (int) rawValue (slotParam (slot, S_TYPE)) : 0;
-        const juce::String head = (slot < NUM_MASTER_SLOTS ? "Master FX" + juce::String (slot + 1) : "Ebene " + juce::String ((slot - NUM_MASTER_SLOTS) / SLOTS_PER_LAYER + 1) + " FX" + juce::String ((slot - NUM_MASTER_SLOTS) % SLOTS_PER_LAYER + 1)) + " " + toJ (fxNames()[(size_t) type]) + " ";
+        const int pos = fxPosition (slot) + 1, sc = scopeOf (slot);
+        const juce::String head = (sc == 0 ? "Master FX" + juce::String (pos) : "Ebene " + juce::String (sc) + " FX" + juce::String (pos)) + " " + toJ (fxNames()[(size_t) type]) + " ";
         if (k == S_MIX) return head + "Mix";
         if (k >= S_P1) return head + juce::String::fromUTF8 (fxInfo (type)[k - S_P1].label);
     }
@@ -301,14 +398,17 @@ std::unique_ptr<juce::XmlElement> TekkforgeProcessor::stateToXml()
             smp.addChild (e, -1, nullptr);
         }
     state.addChild (smp, -1, nullptr);
-    state.setProperty ("format", 4, nullptr);
+    juce::StringArray ord;
+    for (int i = 0; i < NUM_SLOTS; ++i) ord.add (juce::String (fxSlotAt (i)));
+    state.setProperty ("fxorder", ord.joinIntoString (","), nullptr);
+    state.setProperty ("format", 5, nullptr);
     return state.createXml();
 }
 
 /** Presets vor 0.4: Filterarten lagen auf anderen Nummern, Welle war ein Regler und die Tonlage gab es nicht. */
 static void migrateOldState (juce::ValueTree& state)
 {
-    if ((int) state.getProperty ("format", 0) >= 4) return;
+    const int format = (int) state.getProperty ("format", 0);
     const auto find = [&] (const juce::String& id) { for (auto c : state) if (c.getProperty ("id").toString() == id) return c; return juce::ValueTree(); };
     const auto put = [&] (const juce::String& id, float v)
     {
@@ -317,7 +417,7 @@ static void migrateOldState (juce::ValueTree& state)
         c.setProperty ("value", v, nullptr);
     };
     const auto& table = params();
-    for (int m = 0; m < NUM_MODES; ++m)
+    for (int m = 0; m < NUM_MODES && format < 4; ++m)
         for (int l = 0; l < NUM_LAYERS; ++l)
         {
             const auto idOf = [&] (int p) { return juce::String (table[(size_t) modeParam (m, Y (l, p))].id); };
@@ -334,6 +434,54 @@ static void migrateOldState (juce::ValueTree& state)
             }
             put (idOf (LY_KEY), 0.0f);
         }
+
+    // Vor 0.5: 3 statt 6 Slots je Ebene und 6 statt 16 Regler je Effekt
+    if (format < 5)
+    {
+        const auto newSlot = [] (int s) { return s < 8 ? s : 8 + ((s - 8) / legacy::SLOTS_PER_LAYER) * SLOTS_PER_LAYER + (s - 8) % legacy::SLOTS_PER_LAYER; };
+        for (auto c : state)
+        {
+            const auto id = c.getProperty ("id").toString();
+            if (! id.startsWithChar ('s') || ! id.containsChar ('_')) continue;
+            const auto num = id.substring (1).upToFirstOccurrenceOf ("_", false, false);
+            if (! num.containsOnly ("0123456789") || num.isEmpty()) continue;
+            c.setProperty ("id", "s" + juce::String (newSlot (num.getIntValue())) + "_" + id.fromFirstOccurrenceOf ("_", false, false), nullptr);
+        }
+        // Modulationsziele sind Parameternummern, sie verschieben sich mit
+        const int oldEnd = SLOT_BASE + legacy::NUM_SLOTS * legacy::S_COUNT, shift = NUM_SLOTS * S_COUNT - legacy::NUM_SLOTS * legacy::S_COUNT;
+        for (int i = 0; i < NUM_MODS; ++i)
+            if (auto c = find ("mod" + juce::String (i) + "_target"); c.isValid())
+            {
+                const int t = (int) c.getProperty ("value");
+                int n = t;
+                if (t >= SLOT_BASE && t < oldEnd) n = slotParam (newSlot ((t - SLOT_BASE) / legacy::S_COUNT), (t - SLOT_BASE) % legacy::S_COUNT);
+                else if (t >= oldEnd) n = t + shift;
+                c.setProperty ("value", n, nullptr);
+            }
+        // Neue Regler starten so, dass alte Sounds gleich klingen
+        for (int s = 0; s < NUM_SLOTS; ++s)
+        {
+            const auto pre = "s" + juce::String (s) + "_";
+            const auto tc = find (pre + "type");
+            const int type = tc.isValid() ? (int) tc.getProperty ("value") : 0;
+            const FxP* info = fxInfo (type);
+            for (int k = 6; k < FX_PARAMS; ++k)
+            {
+                float def = info[k].def;
+                if ((type == FX_DELAY && k == 6) || (type == FX_REVERB && k == 6)) def = 0;   // kein Sync, kein Pre-Delay
+                put (pre + "p" + juce::String (k + 1), fxNorm (info[k], def));
+            }
+        }
+    }
+    // Was im Zustand fehlt, startet auf Standard statt den alten Wert zu behalten
+    std::set<juce::String> have;
+    for (auto c : state) have.insert (c.getProperty ("id").toString());
+    for (int i = 0; i < NUM_PARAMS; ++i)
+        if (const auto id = juce::String (table[(size_t) i].id); have.count (id) == 0)
+        {
+            juce::ValueTree c ("PARAM"); c.setProperty ("id", id, nullptr); c.setProperty ("value", table[(size_t) i].def, nullptr);
+            state.addChild (c, -1, nullptr);
+        }
 }
 
 void TekkforgeProcessor::stateFromXml (const juce::XmlElement& xml)
@@ -341,6 +489,27 @@ void TekkforgeProcessor::stateFromXml (const juce::XmlElement& xml)
     if (! xml.hasTagName (apvts.state.getType())) return;
     auto state = juce::ValueTree::fromXml (xml);
     migrateOldState (state);
+    {
+        // Reihenfolge der FX-Kette, je Bereich muss sie jeden Slot genau einmal enthalten
+        auto ord = juce::StringArray::fromTokens (state.getProperty ("fxorder").toString(), ",", "");
+        resetFxOrder();
+        if (ord.size() == NUM_SLOTS)
+        {
+            bool ok = true;
+            for (int sc = 0; sc < NUM_FX_SCOPES && ok; ++sc)
+            {
+                std::vector<int> seen;
+                for (int i = scopeFirst (sc); i < scopeFirst (sc) + scopeCount (sc); ++i)
+                {
+                    const int v = ord[i].getIntValue();
+                    ok = ok && v >= scopeFirst (sc) && v < scopeFirst (sc) + scopeCount (sc) && std::find (seen.begin(), seen.end(), v) == seen.end();
+                    seen.push_back (v);
+                }
+            }
+            if (ok) for (int i = 0; i < NUM_SLOTS; ++i) fxOrder[(size_t) i].store (ord[i].getIntValue());
+        }
+        state.removeProperty ("fxorder", nullptr);
+    }
     if (auto c = state.getChildWithName ("CURVES"); c.isValid())
     {
         for (int l = 0; l < NUM_LFOS; ++l)
@@ -433,7 +602,7 @@ std::unique_ptr<SampleData> TekkforgeProcessor::renderSound (int note, juce::Str
 
     auto eng = std::make_unique<Engine>();
     eng->allocate ((float) rate * (float) factor); eng->setSampleRate ((float) rate * (float) factor);
-    eng->curves = &curves; eng->samples = samples; eng->reset();
+    eng->curves = &curves; eng->samples = samples; eng->fxOrder = fxOrder.data(); eng->reset();
 
     std::unique_ptr<juce::dsp::Oversampling<float>> over;
     if (q > 0)
@@ -522,6 +691,7 @@ void TekkforgeProcessor::resetToDefaults()
     for (int i = 0; i < NUM_PARAMS; ++i) { auto* p = param (i); p->setValueNotifyingHost (p->getDefaultValue()); }
     for (int m = 0; m < NUM_MODES * NUM_LAYERS; ++m) if (liveSamples[(size_t) m] != nullptr) installSample (m, nullptr);
     for (int l = 0; l < NUM_LFOS; ++l) shapeLane (l, 3);
+    resetFxOrder();
     currentPreset = {};
 }
 

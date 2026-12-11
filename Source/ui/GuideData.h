@@ -41,7 +41,7 @@ inline std::vector<Recipe> recipesFor (int mode)
                 u8"Sub und Drive nach Gehör nachregeln." } },
             rhythm,
             { u8"Sidechain",
-              { u8"Bei der Ebene Bass auf FX klicken und in einem Slot Sidechain laden.",
+              { u8"Bei der Ebene Bass auf FX klicken und über + Effekt hinzufügen Sidechain laden.",
                 u8"Am einfachsten ist die Quelle Takt: Der Bass duckt sich auf jeder Viertel.",
                 u8"Mit Bis Freq auf etwa 200 Hz wird nur der Tiefbass geduckt.",
                 u8"Tiefe und Länge einstellen, bis Kick und Bass nicht mehr kollidieren.",

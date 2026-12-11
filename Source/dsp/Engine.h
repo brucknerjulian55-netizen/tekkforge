@@ -398,6 +398,13 @@ class Engine
 {
 public:
     Curves* curves = nullptr;
+    const std::atomic<int>* fxOrder = nullptr;   // Reihenfolge der FX-Kette je Bereich, NUM_SLOTS Eintraege; nullptr = Slotnummer
+    int slotAt (int pos) const
+    {
+        if (fxOrder == nullptr) return pos;
+        const int s = fxOrder[pos].load (std::memory_order_relaxed), sc = scopeOf (pos);
+        return s >= scopeFirst (sc) && s < scopeFirst (sc) + scopeCount (sc) ? s : pos;
+    }
     std::array<std::atomic<float>, NUM_PARAMS>* modView = nullptr;     // aktueller Wert 0..1 inkl. Modulation (fuer die Knobs)
     const std::atomic<const SampleData*>* samples = nullptr;           // sampleSlot (Modus, Ebene)
     std::atomic<float> sideLevel { 0.0f };                             // Pegel am Sidechain-Eingang
@@ -554,19 +561,20 @@ private:
         freePpq += (double) c / sr * bpm / 60.0;
         fxCtx.ppq = ppq >= 0 ? ppq : freePpq;
         fxCtx.sideLevel = sideLevel.load (std::memory_order_relaxed);
+        fxCtx.bpm = bpm;
         for (auto& x : slots) x.ctx = &fxCtx;
 
         for (int l = 0; l < NUM_LAYERS; ++l)
         {
             for (int s = 0; s < SLOTS_PER_LAYER; ++s)
             {
-                const int i = layerSlot (l, s);
+                const int i = slotAt (layerSlot (l, s));
                 slots[(size_t) i].process (buf[l][0], buf[l][1], c, cur + slotParam (i, 0));
             }
             eqs[(size_t) l + 1].process (buf[l][0], buf[l][1], c, cur + eqParam (l + 1, 0, 0));
             for (int i = 0; i < c; ++i) { L[i] += buf[l][0][i]; R[i] += buf[l][1][i]; }
         }
-        for (int s = 0; s < NUM_MASTER_SLOTS; ++s) slots[(size_t) s].process (L, R, c, cur + slotParam (s, 0));
+        for (int s = 0; s < NUM_MASTER_SLOTS; ++s) { const int i = slotAt (s); slots[(size_t) i].process (L, R, c, cur + slotParam (i, 0)); }
         eqs[0].process (L, R, c, cur + eqParam (0, 0, 0));
 
         const float target = dbToGain (cur[G_MASTER]), step = (target - gainNow) / (float) c;

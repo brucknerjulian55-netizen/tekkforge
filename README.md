@@ -39,7 +39,7 @@ Multisynth als VST3 für FL Studio, mit fünf Modi: Melo One-Shot, Stab, Topkick
 - **Vorhören:** Bei gestopptem FL spielt Tekkforge nach jeder Reglerbewegung die letzte Note kurz an. Der Knopf oben schaltet das aus.
 - **Env und LFO wie in Vital:** Unten liegen die Reiter Env 1 bis 3 und LFO 1 bis 4. Ziehe einen Reiter auf einen Regler. Am Regler erscheint ein kleiner Punkt: Nach oben oder unten ziehen stellt die Stärke ein, Rechtsklick entfernt die Verbindung. Der helle Bogen zeigt den Bereich, der Punkt im Ring die aktuelle Position. Quellen laufen pro gespielter Note.
 - **LFO zeichnen:** Zeichne die Form direkt mit der Maus oder wähle eine Vorlage. Start: Frei läuft durch, Je Note beginnt neu, Einmal läuft einmal durch wie eine Hüllkurve.
-- **FX:** Master hat acht Slots, jede Ebene drei. Jeder Effekt darf mehrfach vorkommen.
+- **FX:** Master hat acht Plätze, jede Ebene sechs. Die Kette lässt sich per Ziehen sortieren, jeder Effekt hat eine eigene Seite mit allen Reglern (bis zu 16) und darf mehrfach vorkommen.
 - **Sidechain:** Lade den Effekt in die Bass-Ebene. Quelle Takt duckt auf jeder Viertel, Note bei jeder Note, Link über den Regler Pegel (zum Beispiel mit dem Peak Controller in FL) und Audio über den Sidechain-Eingang. Bis Freq begrenzt das Ducken auf die Bässe.
 - **Sample:** Zeigt das Sample der gewählten Ebene groß, mit Spektrogramm, Tonhöhe, Loop und Startpunkt.
 - **Matrix:** Alle Verbindungen in einer Liste.

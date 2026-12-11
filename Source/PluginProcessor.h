@@ -73,6 +73,20 @@ public:
     std::atomic<bool> auditionNow { false };   // spielt die letzte Note kurz an
     juce::String currentPreset;
 
+    // FX-Kette: je Position der Slot, der dort laeuft. Leere Slots stehen hinten.
+    std::array<std::atomic<int>, tk::NUM_SLOTS> fxOrder;
+    void resetFxOrder();
+    int fxSlotAt (int pos) const { return fxOrder[(size_t) pos].load (std::memory_order_relaxed); }
+    int fxPosition (int slot) const;                       // Position in der Kette, ab 0 innerhalb des Bereichs
+    std::vector<int> fxChain (int scope) const;            // benutzte Slots in Kettenreihenfolge
+    void moveFx (int slot, int toIndex);                   // toIndex = Platz unter den benutzten Slots
+    int addFx (int scope, int type, int atIndex = -1);     // -1 wenn kein Slot frei ist
+    void setFxType (int slot, int type);                   // setzt die Regler auf die Startwerte des Effekts
+    void removeFx (int slot);
+    int duplicateFx (int slot);
+    void disconnectTargets (int first, int last);          // loest Modulationen auf Parameter in [first, last]
+    std::atomic<int> fxVersion { 0 };                      // aendert sich mit der Kette, damit die Oberflaeche neu baut
+
     // gezogene Modulationen
     void connect (int source, int target);
     void disconnect (int slot);

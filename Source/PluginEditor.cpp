@@ -606,7 +606,7 @@ struct TekkforgeEditor::Preview : public juce::Thread
     explicit Preview (TekkforgeProcessor& pr) : juce::Thread ("Tekkforge Vorschau"), p (pr)
     {
         engine = std::make_unique<Engine>();
-        engine->allocate (44100.0f); engine->setSampleRate (44100.0f); engine->curves = &p.curves; engine->samples = p.samples;
+        engine->allocate (44100.0f); engine->setSampleRate (44100.0f); engine->curves = &p.curves; engine->samples = p.samples; engine->fxOrder = p.fxOrder.data();
         startThread (juce::Thread::Priority::low);
     }
     ~Preview() override { stopThread (2000); }
@@ -1135,7 +1135,7 @@ public:
         fxBtn.setButtonText ("FX");
         fxBtn.setColour (juce::TextButton::buttonColourId, theme::well); fxBtn.setColour (juce::TextButton::textColourOffId, theme::ink);
         fxBtn.setColour (juce::ComboBox::outlineColourId, theme::line);
-        fxBtn.onClick = [this] { d.e.fxScope = l + 1; d.e.selectedSlot = layerSlot (l, 0); d.e.showPage (2); };
+        fxBtn.onClick = [this] { d.e.fxScope = l + 1; d.e.selectedSlot = -1; d.e.showPage (2); };
         eqBtn.setButtonText ("EQ");
         eqBtn.setColour (juce::TextButton::buttonColourId, theme::well); eqBtn.setColour (juce::TextButton::textColourOffId, theme::ink);
         eqBtn.setColour (juce::ComboBox::outlineColourId, theme::line);
@@ -1430,78 +1430,93 @@ private:
     Ed& d; int slot; float last = -1, phase = 0; Spectrum* link = nullptr; int grabbed = -1;
 };
 
-class FxRow : public Ticking
+/** Effekte nach Art sortiert, fuer das Auswahlmenue */
+struct FxCategory { const char* name; std::vector<int> types; };
+static const std::vector<FxCategory>& fxCategories()
+{
+    static const std::vector<FxCategory> c {
+        { "Verzerrung", { FX_DIST, FX_DESTRUCTOR, FX_CLIP, FX_SHAPER, FX_CRUSH, FX_TAPE } },
+        { "Filter und EQ", { FX_FILTER, FX_EQ } },
+        { "Dynamik", { FX_COMP, FX_OTT, FX_TRANSIENT, FX_SIDECHAIN, FX_GATE } },
+        { "Modulation", { FX_CHORUS, FX_FLANGER, FX_PHASER, FX_SHIFT, FX_RING } },
+        { "Raum", { FX_DELAY, FX_REVERB, FX_RUMBLE } },
+        { "Stereo", { FX_STEREO } } };
+    return c;
+}
+static void showFxMenu (juce::Component& target, int current, std::function<void (int)> chosen)
+{
+    juce::PopupMenu m;
+    for (auto& c : fxCategories())
+    {
+        juce::PopupMenu sub;
+        for (int t : c.types) sub.addItem (t, U (fxNames()[(size_t) t]), true, t == current);
+        m.addSubMenu (U (c.name), sub);
+    }
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&target),
+                     [chosen = std::move (chosen)] (int r) { if (r > 0) chosen (r); });
+}
+
+/** Auswahl-Regler eines Effekts (Art, Sync, Teiler ...): Klick oeffnet die Liste, Mausrad blaettert. */
+class FxChoice : public Ticking
 {
 public:
-    FxRow (Ed& ed, int slotIndex, int firstSlot, int countSlots, std::function<void (int)> sel, std::function<void (int, int)> mv) : d (ed), slot (slotIndex), first (firstSlot), count (countSlots), select (std::move (sel)), move (std::move (mv)) {}
+    FxChoice (Ed& ed, int paramIndex, const FxP& info, String title) : d (ed), idx (paramIndex), p (info), name (std::move (title))
+    { items = juce::StringArray::fromTokens (p.items, "|", ""); }
+    int current() const { return juce::jlimit (0, items.size() - 1, (int) (fxReal (p, d.p.rawValue (idx)) - p.min)); }
+    void set (int i)
+    {
+        PRef r { d.p.param (idx) }; r.begin(); r.setNorm (fxNorm (p, p.min + (float) juce::jlimit (0, items.size() - 1, i))); r.end();
+    }
     void paint (Graphics& g) override
     {
-        const int t = (int) d.p.rawValue (slotParam (slot, S_TYPE)); const bool on = d.p.rawValue (slotParam (slot, S_ON)) > 0.5f, sel = d.e.selectedSlot == slot;
-        auto b = getLocalBounds().toFloat();
-        g.setColour (sel ? d.acc.withAlpha (0.22f) : theme::plateHi.withAlpha (0.5f)); g.fillRoundedRectangle (b, 6.0f);
-        if (sel) { g.setColour (d.acc); g.fillRoundedRectangle (b.withWidth (4.0f), 2.0f); }
-        g.setColour (theme::dim); g.setFont (theme::font (13.0f)); g.drawText (String (slot - first + 1), 12, 0, 18, getHeight(), juce::Justification::centredLeft, false);
-        g.setColour (t != 0 && on ? theme::ink : theme::dim); g.setFont (theme::font (15.0f, t != 0));
-        g.drawText (U (fxNames()[(size_t) t]), 34, 0, 150, getHeight(), juce::Justification::centredLeft, false);
-        auto led = powerArea().toFloat().withSizeKeepingCentre (16, 16);
-        g.setColour (on ? d.acc : theme::well); g.fillEllipse (led);
-        const float mix = d.p.rawValue (slotParam (slot, S_MIX));
-        Rectangle<float> bar (34.0f, (float) getHeight() - 9.0f, (float) getWidth() - 80.0f, 3.0f);
-        g.setColour (theme::well); g.fillRect (bar); if (t != 0) { g.setColour (d.acc); g.fillRect (bar.withWidth (bar.getWidth() * mix)); }
+        auto b = getLocalBounds();
+        auto lab = b.removeFromBottom (30).removeFromTop (14);
+        auto box = b.withSizeKeepingCentre (b.getWidth() - 8, 30).toFloat();
+        g.setColour (theme::well); g.fillRoundedRectangle (box, 5.0f);
+        g.setColour (d.acc.withAlpha (0.8f)); g.drawRoundedRectangle (box, 5.0f, 1.2f);
+        g.setColour (theme::ink); g.setFont (theme::font (13.0f, true));
+        g.drawFittedText (items[current()], box.toNearestInt().reduced (4, 0), juce::Justification::centred, 1, 0.7f);
+        g.setColour (theme::dim); g.setFont (theme::font (12.0f));
+        g.drawFittedText (name, lab, juce::Justification::centred, 1, 0.7f);
     }
-    Rectangle<int> powerArea() const { return getLocalBounds().removeFromRight (40); }
-    void mouseDown (const juce::MouseEvent& e) override
+    void mouseDown (const juce::MouseEvent&) override
     {
-        if (powerArea().contains (e.getPosition()))
-        {
-            PRef r { d.p.param (slotParam (slot, S_ON)) };
-            r.begin(); r.setNorm (r.real() > 0.5f ? 0.0f : 1.0f); r.end(); repaint();
-        }
+        if (items.size() == 2) { set (1 - current()); repaint(); return; }   // An/Aus: direkt umschalten
+        juce::PopupMenu m;
+        for (int i = 0; i < items.size(); ++i) m.addItem (i + 1, items[i], true, i == current());
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this),
+                         [sp = SafePointer<FxChoice> (this)] (int r) { if (sp != nullptr && r > 0) { sp->set (r - 1); sp->repaint(); } });
     }
-    void mouseUp (const juce::MouseEvent& e) override
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& w) override
     {
-        if (powerArea().contains (e.getMouseDownPosition())) return;
-        if (! e.mouseWasDraggedSinceMouseDown()) { select (slot); return; }
-        const int to = juce::jlimit (first, first + count - 1, slot + (int) std::floor ((float) e.y / (float) getHeight()));
-        if (to != slot) move (slot, to);
+        if (w.deltaY != 0) { set (current() + (w.deltaY < 0 ? 1 : -1)); repaint(); }
     }
+    void tick() override { if (const int c = current(); c != last) { last = c; repaint(); } }
+private:
+    Ed& d; int idx; FxP p; String name; juce::StringArray items; int last = -1;
+};
+
+class FxPage;
+/** Eine Zeile der Kette: Klick waehlt, Ziehen sortiert, Punkt rechts schaltet, x entfernt. */
+class FxChainRow : public Ticking
+{
+public:
+    FxChainRow (Ed& ed, int slotIndex, int position, FxPage& owner) : d (ed), slot (slotIndex), pos (position), page (owner) {}
+    void paint (Graphics& g) override;
+    Rectangle<int> powerArea() const { return getLocalBounds().removeFromRight (64).removeFromLeft (32); }
+    Rectangle<int> removeArea() const { return getLocalBounds().removeFromRight (32); }
+    void mouseDown (const juce::MouseEvent& e) override;
+    void mouseDrag (const juce::MouseEvent& e) override;
+    void mouseUp (const juce::MouseEvent& e) override;
+    juce::MouseCursor getMouseCursor() override { return dragging ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::NormalCursor; }
     void tick() override
     {
         float sum = 0; for (int k : { S_ON, S_TYPE, S_MIX }) sum = sum * 7 + d.p.rawValue (slotParam (slot, k));
         if (sum != last) { last = sum; repaint(); }
     }
+    const int slot, pos;
 private:
-    Ed& d; int slot, first, count; float last = -1; std::function<void (int)> select; std::function<void (int, int)> move;
-};
-
-/** Effektauswahl als Raster: Beim Wechsel starten die Regler mit sinnvollen Werten. */
-class FxTypeGrid : public Ticking
-{
-public:
-    FxTypeGrid (Ed& ed, int slotIndex, std::function<void()> changed) : d (ed), slot (slotIndex), onChange (std::move (changed)) {}
-    void paint (Graphics& g) override
-    {
-        const int cur = (int) d.p.rawValue (slotParam (slot, S_TYPE));
-        const float w = (float) getWidth() / 8.0f, h = (float) getHeight() / 3.0f;
-        for (int i = 0; i < FX_TYPES; ++i)
-        {
-            Rectangle<float> r ((float) (i % 8) * w, (float) (i / 8) * h, w, h); r.reduce (2, 2);
-            g.setColour (i == cur ? d.acc : theme::well); g.fillRoundedRectangle (r, 5.0f);
-            g.setColour (i == cur ? theme::well : theme::ink); g.setFont (theme::font (13.5f, i == cur));
-            g.drawText (U (fxNames()[(size_t) i]), r, juce::Justification::centred, false);
-        }
-    }
-    void mouseDown (const juce::MouseEvent& e) override
-    {
-        const int i = juce::jlimit (0, FX_TYPES - 1, e.y * 3 / getHeight() * 8 + e.x * 8 / getWidth());
-        PRef t { d.p.param (slotParam (slot, S_TYPE)) }; t.begin(); t.setReal ((float) i); t.end();
-        const FxP* info = fxInfo (i);
-        for (int k = 0; k < FX_PARAMS; ++k) { PRef r { d.p.param (slotParam (slot, S_P1 + k)) }; r.begin(); r.setReal (fxNorm (info[k], info[k].def)); r.end(); }
-        PRef m { d.p.param (slotParam (slot, S_MIX)) }; m.begin(); m.setReal (fxDefaultMix (i)); m.end();
-        onChange();
-    }
-private:
-    Ed& d; int slot; std::function<void()> onChange;
+    Ed& d; FxPage& page; float last = -1; bool dragging = false;
 };
 
 class FxPage : public Ticking
@@ -1509,84 +1524,266 @@ class FxPage : public Ticking
 public:
     explicit FxPage (Ed& ed) : d (ed)
     {
-        const int scope = d.e.fxScope;
-        const int firstSlot = scope == 0 ? 0 : layerSlot (scope - 1, 0), countSlots = scope == 0 ? NUM_MASTER_SLOTS : SLOTS_PER_LAYER;
-        if (d.e.selectedSlot < firstSlot || d.e.selectedSlot >= firstSlot + countSlots) d.e.selectedSlot = firstSlot;
-        for (int i = 0; i <= NUM_LAYERS; ++i)
+        scope = juce::jlimit (0, NUM_FX_SCOPES - 1, d.e.fxScope);
+        chain = d.p.fxChain (scope);
+        if (std::find (chain.begin(), chain.end(), d.e.selectedSlot) == chain.end())
+            d.e.selectedSlot = chain.empty() ? -1 : chain.front();
+        for (int i = 0; i < NUM_FX_SCOPES; ++i)
         {
-            auto b = std::make_unique<juce::TextButton> (i == 0 ? String ("Master") : U (layerName (d.mode, i - 1)));
+            const int used = (int) d.p.fxChain (i).size();
+            auto b = std::make_unique<juce::TextButton> ((i == 0 ? String ("Master") : U (layerName (d.mode, i - 1))) + (used > 0 ? " (" + String (used) + ")" : String()));
             b->setColour (juce::TextButton::buttonColourId, i == scope ? d.acc : theme::well);
             b->setColour (juce::TextButton::textColourOffId, i == scope ? theme::well : theme::ink);
             b->setColour (juce::ComboBox::outlineColourId, theme::line);
             b->onClick = [this, i] { d.e.fxScope = i; d.e.requestRebuild(); };
             addAndMakeVisible (*b); scopeTabs.push_back (std::move (b));
         }
-        for (int s = firstSlot; s < firstSlot + countSlots; ++s)
+        for (int i = 0; i < (int) chain.size(); ++i)
         {
-            rows.push_back (std::make_unique<FxRow> (d, s, firstSlot, countSlots, [this] (int x) { d.e.selectedSlot = x; d.e.requestRebuild(); },
-                                                     [this] (int a, int b) { swap (a, b); }));
+            rows.push_back (std::make_unique<FxChainRow> (d, chain[(size_t) i], i, *this));
             addAndMakeVisible (*rows.back());
         }
+        const bool full = (int) chain.size() >= scopeCount (scope);
+        addBtn.setButtonText (full ? U ("Kette ist voll") : U ("+  Effekt hinzufügen"));
+        addBtn.setEnabled (! full);
+        styleBtn (addBtn, true);
+        addBtn.onClick = [this] { showFxMenu (addBtn, -1, [this] (int t) { const int s = d.p.addFx (scope, t); if (s >= 0) d.e.selectedSlot = s; d.e.requestRebuild(); }); };
+        addAndMakeVisible (addBtn);
+
         const int s = d.e.selectedSlot;
-        grid = std::make_unique<FxTypeGrid> (d, s, [this] { d.e.requestRebuild(); });
-        visual = std::make_unique<FxVisual> (d, s);
-        addAndMakeVisible (*grid);
-        const int t = (int) d.p.rawValue (slotParam (s, S_TYPE));
-        if (t == FX_EQ || t == FX_FILTER)
+        if (s >= 0)
         {
-            analyzer = std::make_unique<Spectrum> (d, [] (std::vector<float>&) {});
-            addAndMakeVisible (*analyzer);
-            visual->attachTo (analyzer.get());
-        }
-        addAndMakeVisible (*visual);
-        if (t != 0)
-        {
+            const int t = (int) d.p.rawValue (slotParam (s, S_TYPE));
+            typeBtn.setButtonText (U (fxNames()[(size_t) t]) + U ("  ▾"));
+            styleBtn (typeBtn, false);
+            typeBtn.onClick = [this, s, t] { showFxMenu (typeBtn, t, [this, s] (int nt) { d.p.setFxType (s, nt); d.e.requestRebuild(); }); };
+            addAndMakeVisible (typeBtn);
+            for (auto* b : { &dupBtn, &resetBtn, &delBtn }) { styleBtn (*b, false); addAndMakeVisible (*b); }
+            dupBtn.setButtonText (U ("Duplizieren")); dupBtn.setEnabled (! full);
+            dupBtn.onClick = [this, s] { const int n = d.p.duplicateFx (s); if (n >= 0) d.e.selectedSlot = n; d.e.requestRebuild(); };
+            resetBtn.setButtonText (U ("Zurücksetzen"));
+            resetBtn.onClick = [this, s, t] { const float mix = d.p.rawValue (slotParam (s, S_MIX)); d.p.setFxType (s, t);
+                                              PRef m { d.p.param (slotParam (s, S_MIX)) }; m.begin(); m.setReal (mix); m.end(); };
+            delBtn.setButtonText (U ("Entfernen"));
+            delBtn.onClick = [this, s] { d.p.removeFx (s); d.e.requestRebuild(); };
+
+            visual = std::make_unique<FxVisual> (d, s);
+            if (t == FX_EQ || t == FX_FILTER)
+            {
+                analyzer = std::make_unique<Spectrum> (d, [] (std::vector<float>&) {});
+                addAndMakeVisible (*analyzer);
+                visual->attachTo (analyzer.get());
+            }
+            addAndMakeVisible (*visual);
+
+            // Regler in Gruppen, eine Gruppe beginnt dort, wo der Effekt sie benennt
+            const FxP* info = fxInfo (t);
+            String group = U ("Klang");
             for (int k = 0; k < FX_PARAMS; ++k)
             {
-                const auto* info = fxInfo (t);
                 if (info[k].label[0] == 0) continue;
-                knobs.push_back (std::make_unique<Knob> (d, slotParam (s, S_P1 + k), U (info[k].label)));
-                addAndMakeVisible (*knobs.back());
+                if (info[k].group != nullptr) group = U (info[k].group);
+                if (info[k].items != nullptr) items.push_back ({ std::make_unique<FxChoice> (d, slotParam (s, S_P1 + k), info[k], U (info[k].label)), group });
+                else items.push_back ({ std::make_unique<Knob> (d, slotParam (s, S_P1 + k), U (info[k].label)), group });
             }
-            knobs.push_back (std::make_unique<Knob> (d, slotParam (s, S_MIX), "Mix"));
-            addAndMakeVisible (*knobs.back());
+            items.push_back ({ std::make_unique<Knob> (d, slotParam (s, S_MIX), "Mix"), U ("Ausgang") });
+            for (auto& it : items) addAndMakeVisible (*it.knob);
         }
     }
-    void swap (int a, int b)
+    static void styleBtn (juce::TextButton& b, bool strong)
     {
-        for (int k = 0; k < S_COUNT; ++k)
+        b.setColour (juce::TextButton::buttonColourId, strong ? theme::plateHi : theme::well);
+        b.setColour (juce::TextButton::textColourOffId, theme::ink);
+        b.setColour (juce::ComboBox::outlineColourId, theme::line);
+    }
+
+    // Ziehen in der Kette: Platz aus der Mausposition, beim Loslassen umsortieren
+    int dropIndex (const FxChainRow& row, int yInPage) const
+    {
+        int idx = 0;
+        for (auto& r : rows)
+            if (r.get() != &row && r->getBounds().getCentreY() < yInPage) ++idx;
+        return idx;
+    }
+    void dragRow (const FxChainRow& row, int yInPage)
+    {
+        const int idx = dropIndex (row, yInPage);
+        int lineY = listTop;
+        int seen = 0;
+        for (auto& r : rows)
         {
-            PRef x { d.p.param (slotParam (a, k)) }, y { d.p.param (slotParam (b, k)) };
-            const float vx = x.norm(), vy = y.norm();
-            x.begin(); y.begin(); x.setNorm (vy); y.setNorm (vx); x.end(); y.end();
+            if (r.get() == &row) continue;
+            if (seen == idx) { lineY = r->getY() - 3; break; }
+            lineY = r->getBottom() + 3; ++seen;
         }
-        d.e.selectedSlot = b;
+        dropLine = lineY; repaint();
+    }
+    void dropRow (const FxChainRow& row, int yInPage)
+    {
+        dropLine = -1;
+        const int idx = dropIndex (row, yInPage);
+        if (idx != row.pos) d.p.moveFx (row.slot, idx);
         d.e.requestRebuild();
     }
+    void selectRow (int slot) { d.e.selectedSlot = slot; d.e.requestRebuild(); }
+    void rowMenu (FxChainRow& row)
+    {
+        juce::PopupMenu m;
+        m.addItem (1, U ("Effekt wechseln ...")); m.addItem (2, U ("Duplizieren"), (int) chain.size() < scopeCount (scope));
+        m.addItem (3, U ("Nach oben"), row.pos > 0); m.addItem (4, U ("Nach unten"), row.pos < (int) chain.size() - 1);
+        m.addSeparator(); m.addItem (5, U ("Entfernen"));
+        const int slot = row.slot, pos = row.pos;
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&row), [sp = juce::Component::SafePointer<FxPage> (this), slot, pos] (int r)
+        {
+            if (sp == nullptr || r == 0) return;
+            auto* self = sp.getComponent(); auto& d = self->d;
+            if (r == 1) { showFxMenu (self->typeBtn.isVisible() ? (juce::Component&) self->typeBtn : (juce::Component&) *self, (int) d.p.rawValue (slotParam (slot, S_TYPE)), [self, slot] (int t) { self->d.p.setFxType (slot, t); self->d.e.selectedSlot = slot; self->d.e.requestRebuild(); }); return; }
+            if (r == 2) { const int n = d.p.duplicateFx (slot); if (n >= 0) d.e.selectedSlot = n; }
+            if (r == 3) d.p.moveFx (slot, pos - 1);
+            if (r == 4) d.p.moveFx (slot, pos + 1);
+            if (r == 5) d.p.removeFx (slot);
+            d.e.requestRebuild();
+        });
+    }
+
     void resized() override
     {
         auto b = getLocalBounds();
-        auto left = b.removeFromLeft (290); b.removeFromLeft (10);
+        auto left = b.removeFromLeft (300); b.removeFromLeft (12);
         auto tabs = left.removeFromTop (34); const int tw = tabs.getWidth() / (int) scopeTabs.size();
         for (auto& t : scopeTabs) t->setBounds (tabs.removeFromLeft (tw).withTrimmedRight (3));
-        left.removeFromTop (6);
-        const int h = juce::jmin (84, left.getHeight() / NUM_MASTER_SLOTS);
-        for (auto& r : rows) r->setBounds (left.removeFromTop (h).reduced (0, 3));
-        grid->setBounds (b.removeFromTop (126)); b.removeFromTop (8);
-        auto row = b.removeFromBottom (92);
-        if (! knobs.empty()) { const int w = row.getWidth() / 7; for (auto& k : knobs) k->setBounds (row.removeFromLeft (w)); }
-        b.removeFromBottom (6);
+        left.removeFromTop (10);
+        listTop = left.getY();
+        for (auto& r : rows) r->setBounds (left.removeFromTop (50).withTrimmedBottom (5));
+        addBtn.setBounds (left.removeFromTop (40));
+        hintArea = left.removeFromBottom (60);
+
+        right = b;
+        if (visual == nullptr) return;
+        auto head = b.removeFromTop (40);
+        typeBtn.setBounds (head.removeFromLeft (260));
+        for (auto* x : { &delBtn, &resetBtn, &dupBtn }) { x->setBounds (head.removeFromRight (120)); head.removeFromRight (6); }
+        b.removeFromTop (10);
+
+        // Regler fliessen in Zeilen, jede Gruppe bekommt ihre Ueberschrift
+        constexpr int cw = 84, ch = 96, title = 18, gap = 22;
+        groupTitles.clear();
+        const int rowsNeeded = [&]
+        {
+            int x = 0, r = 1; String g;
+            for (auto& it : items)
+            {
+                if (it.group != g) { if (x > 0) x += gap; g = it.group; if (x + cw > b.getWidth()) { x = 0; ++r; } }
+                if (x + cw > b.getWidth()) { x = 0; ++r; }
+                x += cw;
+            }
+            return r;
+        }();
+        auto knobArea = b.removeFromBottom (rowsNeeded * (ch + title));
+        b.removeFromBottom (10);
+        int x = knobArea.getX(), y = knobArea.getY(); String g;
+        for (auto& it : items)
+        {
+            if (it.group != g)
+            {
+                if (x > knobArea.getX()) x += gap;
+                if (x + cw > knobArea.getRight()) { x = knobArea.getX(); y += ch + title; }
+                g = it.group;
+                groupTitles.push_back ({ Rectangle<int> (x, y, cw * 4, title), g });
+            }
+            if (x + cw > knobArea.getRight()) { x = knobArea.getX(); y += ch + title; }
+            it.knob->setBounds (x, y + title, cw, ch);
+            x += cw;
+        }
         if (analyzer != nullptr) analyzer->setBounds (b);
         visual->setBounds (b);
     }
-    void paint (Graphics&) override {}
+    void paint (Graphics& g) override
+    {
+        g.setFont (theme::font (12.5f));
+        g.setColour (theme::dim);
+        g.drawFittedText (U ("Effekte laufen von oben nach unten. Zeilen ziehen zum Sortieren, Rechtsklick für mehr. ")
+                              + String (chain.size()) + " / " + String (scopeCount (scope)) + U (" Plätze belegt."),
+                          hintArea, juce::Justification::topLeft, 4);
+        if (visual == nullptr)
+        {
+            g.setFont (theme::font (17.0f)); g.setColour (theme::dim);
+            g.drawFittedText (U ("Noch kein Effekt in diesem Bereich.\nKlick links auf + Effekt hinzufügen."), right, juce::Justification::centred, 3);
+        }
+        for (auto& t : groupTitles)
+        {
+            g.setColour (d.acc); g.setFont (theme::font (12.0f, true));
+            g.drawText (t.second.toUpperCase(), t.first.withTrimmedLeft (6), juce::Justification::centredLeft, false);
+        }
+    }
+    void paintOverChildren (Graphics& g) override
+    {
+        if (dropLine >= 0) { g.setColour (d.acc); g.fillRoundedRectangle (0.0f, (float) dropLine - 1.5f, 300.0f, 3.0f, 1.5f); }
+    }
+    void tick() override
+    {
+        Ticking::tick();
+        // Kette von aussen geaendert (Automation, Preset): neu aufbauen
+        if (d.p.fxChain (scope) != chain) d.e.requestRebuild();
+    }
 private:
-    Ed& d;
-    std::vector<std::unique_ptr<FxRow>> rows;
+    Ed& d; int scope = 0, listTop = 0, dropLine = -1;
+    std::vector<int> chain;
+    struct Item { std::unique_ptr<Ticking> knob; String group; };
+    std::vector<Item> items;
+    std::vector<std::pair<Rectangle<int>, String>> groupTitles;
+    Rectangle<int> hintArea, right;
+    std::vector<std::unique_ptr<FxChainRow>> rows;
     std::vector<std::unique_ptr<juce::TextButton>> scopeTabs;
-    std::vector<std::unique_ptr<Knob>> knobs;
-    std::unique_ptr<FxTypeGrid> grid; std::unique_ptr<Spectrum> analyzer; std::unique_ptr<FxVisual> visual;
+    juce::TextButton addBtn, typeBtn, dupBtn, resetBtn, delBtn;
+    std::unique_ptr<Spectrum> analyzer; std::unique_ptr<FxVisual> visual;
 };
+
+void FxChainRow::paint (Graphics& g)
+{
+    const int t = (int) d.p.rawValue (slotParam (slot, S_TYPE)); const bool on = d.p.rawValue (slotParam (slot, S_ON)) > 0.5f, sel = d.e.selectedSlot == slot;
+    auto b = getLocalBounds().toFloat();
+    g.setColour (sel ? d.acc.withAlpha (0.22f) : theme::plateHi.withAlpha (dragging ? 0.9f : 0.5f)); g.fillRoundedRectangle (b, 6.0f);
+    if (sel) { g.setColour (d.acc); g.fillRoundedRectangle (b.withWidth (4.0f), 2.0f); }
+    g.setColour (theme::dim);
+    for (int i = 0; i < 3; ++i) g.fillRect (12.0f, b.getCentreY() - 5.0f + (float) i * 4.0f, 10.0f, 1.5f);   // Griff
+    g.setFont (theme::font (13.0f)); g.drawText (String (pos + 1), 28, 0, 18, getHeight(), juce::Justification::centredLeft, false);
+    g.setColour (on ? theme::ink : theme::dim); g.setFont (theme::font (15.5f, true));
+    g.drawText (U (fxNames()[(size_t) t]), 48, 0, getWidth() - 120, getHeight() - 6, juce::Justification::centredLeft, false);
+    auto led = powerArea().toFloat().withSizeKeepingCentre (14, 14);
+    g.setColour (on ? d.acc : theme::well); g.fillEllipse (led);
+    g.setColour (theme::dim); g.setFont (theme::font (15.0f));
+    g.drawText ("x", removeArea(), juce::Justification::centred, false);
+    const float mix = d.p.rawValue (slotParam (slot, S_MIX));
+    Rectangle<float> bar (48.0f, (float) getHeight() - 9.0f, (float) getWidth() - 120.0f, 3.0f);
+    g.setColour (theme::well); g.fillRect (bar); g.setColour (on ? d.acc : theme::dim); g.fillRect (bar.withWidth (bar.getWidth() * mix));
+}
+void FxChainRow::mouseDown (const juce::MouseEvent& e)
+{
+    if (e.mods.isPopupMenu()) { page.rowMenu (*this); return; }
+    if (powerArea().contains (e.getPosition()))
+    {
+        PRef r { d.p.param (slotParam (slot, S_ON)) };
+        r.begin(); r.setNorm (r.real() > 0.5f ? 0.0f : 1.0f); r.end(); repaint();
+    }
+}
+void FxChainRow::mouseDrag (const juce::MouseEvent& e)
+{
+    if (e.mods.isPopupMenu() || powerArea().contains (e.getMouseDownPosition()) || removeArea().contains (e.getMouseDownPosition())) return;
+    if (! dragging && e.getDistanceFromDragStart() < 5) return;
+    dragging = true;
+    setAlwaysOnTop (true);
+    setTopLeftPosition (getX(), e.getEventRelativeTo (&page).y - e.getMouseDownY());
+    page.dragRow (*this, e.getEventRelativeTo (&page).y);
+}
+void FxChainRow::mouseUp (const juce::MouseEvent& e)
+{
+    if (e.mods.isPopupMenu()) return;
+    if (dragging) { dragging = false; page.dropRow (*this, e.getEventRelativeTo (&page).y); return; }
+    if (powerArea().contains (e.getMouseDownPosition())) return;
+    if (removeArea().contains (e.getMouseDownPosition())) { d.p.removeFx (slot); d.e.requestRebuild(); return; }
+    page.selectRow (slot);
+}
 
 // ---------------- Seite: EQ ------------------------------------------------
 static const char* const eqKindNames[8] = { "Glocke", "Low Shelf", "High Shelf", "Low Cut", "High Cut", "Notch", "Bandpass", "Tilt" };
@@ -2689,6 +2886,7 @@ void TekkforgeEditor::timerCallback()
 {
     const int mode = (int) proc.rawValue (G_MODE);
     if (mode != lastMode || theme::current != lastTheme || proc.sampleVersion.load() != lastSample) { rebuild(); return; }
+    if (const int fv = proc.fxVersion.load(); fv != lastFx) { lastFx = fv; if (pageIndex == 2) { rebuild(); return; } }
 
     float now[NUM_PARAMS]; proc.snapshot (now);
     bool changed = false;

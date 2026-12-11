@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Tekkforge VERSION 0.4.0 LANGUAGES C CXX)
+project(Tekkforge VERSION 0.5.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -36,3 +36,13 @@ endif()
 target_link_libraries(Tekkforge PRIVATE
     juce::juce_audio_utils juce::juce_dsp
     PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+
+# Test fuer Presets und FX-Kette (nur lokal: cmake -DTEKK_TESTS=ON)
+option(TEKK_TESTS "Zustandstest bauen" OFF)
+if(TEKK_TESTS)
+    juce_add_console_app(TekkforgeStateTest PRODUCT_NAME "TekkforgeStateTest")
+    target_sources(TekkforgeStateTest PRIVATE Tests/state_test.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp)
+    target_include_directories(TekkforgeStateTest PRIVATE Source)
+    target_compile_definitions(TekkforgeStateTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JucePlugin_VersionString="test")
+    target_link_libraries(TekkforgeStateTest PRIVATE juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
+endif()
