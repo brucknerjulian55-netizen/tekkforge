@@ -1,6 +1,7 @@
 #include "PluginEditor.h"
 #include "ui/GuideData.h"
 #include "ui/Themes.h"
+#include "ui/Live.h"
 #include "dsp/SampleAnalysis.h"
 #include <mutex>
 using namespace tk;
@@ -9,28 +10,105 @@ using juce::Colour; using juce::Graphics; using juce::Rectangle; using juce::Str
 // ---------------- Farben und Schrift ---------------------------------------
 namespace theme
 {
+    /** Ein Design: 12 Farben plus Live-Hintergrund. Reihenfolge der Farben wie in slotName. */
+    struct Pal { juce::uint32 c[12] {}; tk::LiveDef live {}; };
+    constexpr int NUM_SLOTS = 12;
+    inline const char* slotName (int i)
+    {
+        static const char* n[NUM_SLOTS] = { "Hintergrund", "Flächen", "Vertiefungen", "Linien", "Schrift", "Schrift leise", "Warnung",
+                                            "Akzent Melo", "Akzent Stab", "Akzent Topkick", "Akzent Kickbass", "Akzent Kick" };
+        return n[juce::jlimit (0, NUM_SLOTS - 1, i)];
+    }
     inline Colour plate, plateHi, well, line, ink, dim, hot;
     inline Colour accents[5];
-    inline int current = -1;                      // gilt fuer alle offenen Instanzen
-    inline juce::File choiceFile()
+    inline int current = -1;                      // fertiges Design, -1 = eigenes Design
+    inline juce::String currentName;              // Name des eigenen Designs
+    inline Pal pal;
+    inline int version = 0;                       // zaehlt jede Farbaenderung, die Fenster bauen dann neu
+    inline int liveFps = 30;                      // 0 = Hintergrund steht still (spart Rechenzeit), 15 oder 30
+    inline juce::File baseDir() { return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("Tekkforge"); }
+    inline juce::File choiceFile() { return baseDir().getChildFile ("design.txt"); }
+    inline juce::File userDir() { auto d = baseDir().getChildFile ("Designs"); d.createDirectory(); return d; }
+    inline Pal fromDef (const tk::ThemeDef& t)
     {
-        return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("Tekkforge").getChildFile ("design.txt");
+        Pal p; const juce::uint32 v[7] = { t.plate, t.plateHi, t.well, t.line, t.ink, t.dim, t.hot };
+        for (int i = 0; i < 7; ++i) p.c[i] = v[i];
+        for (int a = 0; a < 5; ++a) p.c[7 + a] = t.accent[a];
+        p.live = t.live; return p;
+    }
+    inline void applyPal (const Pal& p)
+    {
+        pal = p;
+        plate = Colour (p.c[0]); plateHi = Colour (p.c[1]); well = Colour (p.c[2]); line = Colour (p.c[3]);
+        ink = Colour (p.c[4]); dim = Colour (p.c[5]); hot = Colour (p.c[6]);
+        for (int a = 0; a < 5; ++a) accents[a] = Colour (p.c[7 + a]);
+        ++version;
     }
     inline void apply (int i)
     {
         i = juce::jlimit (0, NUM_THEMES - 1, i);
-        const auto& t = themeDef (i);
-        plate = Colour (t.plate); plateHi = Colour (t.plateHi); well = Colour (t.well); line = Colour (t.line);
-        ink = Colour (t.ink); dim = Colour (t.dim); hot = Colour (t.hot);
-        for (int a = 0; a < 5; ++a) accents[a] = Colour (t.accent[a]);
-        current = i;
+        current = i; currentName = {};
+        applyPal (fromDef (themeDef (i)));
     }
-    inline void saveChoice() { choiceFile().getParentDirectory().createDirectory(); choiceFile().replaceWithText (juce::String (current)); }
-    inline void loadChoice() { if (current < 0) apply (choiceFile().loadFileAsString().getIntValue()); }
+    // Eigene Designs: eine kleine XML-Datei je Design im Ordner Designs
+    inline std::unique_ptr<juce::XmlElement> toXml (const Pal& p, const juce::String& name)
+    {
+        auto x = std::make_unique<juce::XmlElement> ("TKDESIGN");
+        x->setAttribute ("name", name);
+        for (int i = 0; i < NUM_SLOTS; ++i) x->setAttribute ("c" + juce::String (i), juce::String::toHexString ((int) p.c[i]).paddedLeft ('0', 8));
+        x->setAttribute ("style", p.live.style); x->setAttribute ("speed", p.live.speed); x->setAttribute ("react", p.live.react);
+        x->setAttribute ("amount", p.live.amount); x->setAttribute ("seed", p.live.seed);
+        return x;
+    }
+    inline bool fromXml (const juce::XmlElement& x, Pal& p, juce::String& name)
+    {
+        if (! x.hasTagName ("TKDESIGN")) return false;
+        name = x.getStringAttribute ("name");
+        for (int i = 0; i < NUM_SLOTS; ++i) p.c[i] = (juce::uint32) x.getStringAttribute ("c" + juce::String (i), "ff000000").getHexValue64();
+        p.live.style = juce::jlimit (0, tk::live::NUM_STYLES - 1, x.getIntAttribute ("style", 0));
+        p.live.speed = (float) x.getDoubleAttribute ("speed", 1.0); p.live.react = (float) x.getDoubleAttribute ("react", 0.7);
+        p.live.amount = (float) x.getDoubleAttribute ("amount", 0.55); p.live.seed = x.getIntAttribute ("seed", 7);
+        return true;
+    }
+    inline juce::File userFile (const juce::String& name) { return userDir().getChildFile (juce::File::createLegalFileName (name) + ".tkdesign"); }
+    inline juce::Array<juce::File> userFiles() { auto a = userDir().findChildFiles (juce::File::findFiles, false, "*.tkdesign"); a.sort(); return a; }
+    inline bool saveUser (const Pal& p, const juce::String& name) { auto x = toXml (p, name); return x->writeTo (userFile (name)); }
+    inline bool applyUser (const juce::File& f)
+    {
+        auto x = juce::XmlDocument::parse (f); Pal p; juce::String n;
+        if (x == nullptr || ! fromXml (*x, p, n)) return false;
+        current = -1; currentName = n.isNotEmpty() ? n : f.getFileNameWithoutExtension();
+        applyPal (p); return true;
+    }
+    inline void saveChoice()
+    {
+        choiceFile().getParentDirectory().createDirectory();
+        choiceFile().replaceWithText ((current >= 0 ? "b:" + juce::String (current) : "u:" + currentName) + "\nfps:" + juce::String (liveFps));
+    }
+    inline void loadChoice()
+    {
+        if (version > 0) return;                  // gilt fuer alle offenen Instanzen
+        const auto lines = juce::StringArray::fromLines (choiceFile().loadFileAsString());
+        const auto first = lines[0].trim();
+        for (auto& l : lines) if (l.startsWith ("fps:")) liveFps = juce::jlimit (0, 30, l.substring (4).getIntValue());
+        if (first.startsWith ("u:") && applyUser (userFile (first.substring (2)))) return;
+        apply (first.startsWith ("b:") ? first.substring (2).getIntValue() : first.getIntValue());
+    }
     inline Colour accent (int mode) { static const int map[3] = { 0, 1, 4 }; return accents[map[juce::jlimit (0, 2, mode)]]; }
     inline juce::Font font (float h, bool bold = false)
     {
         return juce::Font (juce::FontOptions (h, bold ? juce::Font::bold : juce::Font::plain));
+    }
+    /** WCAG-Kontrast zweier Farben, ab 4.5 gut lesbar */
+    inline float contrast (Colour a, Colour b)
+    {
+        const auto lum = [] (Colour c)
+        {
+            const auto ch = [] (float v) { return v <= 0.03928f ? v / 12.92f : std::pow ((v + 0.055f) / 1.055f, 2.4f); };
+            return 0.2126f * ch (c.getFloatRed()) + 0.7152f * ch (c.getFloatGreen()) + 0.0722f * ch (c.getFloatBlue());
+        };
+        const float x = lum (a), y = lum (b);
+        return (juce::jmax (x, y) + 0.05f) / (juce::jmin (x, y) + 0.05f);
     }
 }
 static String U (const char* s) { return String::fromUTF8 (s); }
@@ -3092,8 +3170,9 @@ public:
     Rectangle<int> themeArea() const { auto b = getLocalBounds(); b.removeFromLeft (b.getWidth() / 2 + 8); b.removeFromTop (262); return b; }
     Rectangle<int> swatch (int i) const
     {
-        auto a = themeArea(); const int w = a.getWidth() / 2, h = a.getHeight() / 4;
-        return Rectangle<int> (a.getX() + (i % 2) * w, a.getY() + (i / 2) * h, w, h).reduced (4);
+        // 16 Designs plus Kachel fuer den Designer, drei Spalten
+        auto a = themeArea(); const int w = a.getWidth() / 3, h = a.getHeight() / 6;
+        return Rectangle<int> (a.getX() + (i % 3) * w, a.getY() + (i / 3) * h, w, h).reduced (3);
     }
     void resized() override
     {
@@ -3132,16 +3211,26 @@ public:
             const auto& t = themeDef (i); auto r = swatch (i).toFloat();
             g.setColour (Colour (t.plate)); g.fillRoundedRectangle (r, 6.0f);
             if (i == theme::current) { g.setColour (Colour (t.ink)); g.drawRoundedRectangle (r.reduced (1), 6.0f, 2.0f); }
-            auto in = r.reduced (10, 8);
-            g.setColour (Colour (t.ink)); g.setFont (theme::font (14.0f, true));
-            g.drawText (U (t.name), in.removeFromTop (20), juce::Justification::centredLeft, false);
-            in.removeFromTop (4);
+            auto in = r.reduced (8, 6);
+            auto head = in.removeFromTop (18);
+            g.setColour (Colour (t.ink)); g.setFont (theme::font (13.0f, true));
+            g.drawText (U (t.name), head, juce::Justification::centredLeft, false);
+            if (t.live.style != 0) { g.setColour (Colour (t.accent[4])); g.setFont (theme::font (11.0f, true)); g.drawText ("LIVE", head, juce::Justification::centredRight, false); }
+            in.removeFromTop (3);
             const float w = in.getWidth() / 5.0f;
             for (int a = 0; a < 5; ++a) { g.setColour (Colour (t.accent[a])); g.fillRoundedRectangle (in.getX() + (float) a * w, in.getY(), w - 3, in.getHeight(), 3.0f); }
         }
     }
+    void paintOverChildren (Graphics& g) override
+    {
+        auto r = swatch (NUM_THEMES).toFloat();
+        g.setColour (d.acc); g.fillRoundedRectangle (r, 6.0f);
+        g.setColour (theme::well); g.setFont (theme::font (14.0f, true));
+        g.drawFittedText (U ("Designer öffnen\n") + (theme::current < 0 ? U ("Eigenes: ") + theme::currentName : U ("Eigene Farben und Live")), r.toNearestInt().reduced (6), juce::Justification::centred, 2);
+    }
     void mouseDown (const juce::MouseEvent& e) override
     {
+        if (swatch (NUM_THEMES).contains (e.getPosition())) { d.e.showPage (8); return; }
         for (int i = 0; i < NUM_THEMES; ++i)
             if (swatch (i).contains (e.getPosition())) { theme::apply (i); theme::saveChoice(); return; }
     }
@@ -3313,6 +3402,392 @@ private:
     bool hasSample = false; SampleReport report; SuggestionSet advice;
 };
 
+// ---------------- Seite: Designer ------------------------------------------
+namespace design
+{
+    using theme::Pal;
+    inline Colour hsv (float h, float s, float v) { return Colour::fromHSV (h - std::floor (h), juce::jlimit (0.0f, 1.0f, s), juce::jlimit (0.0f, 1.0f, v), 1.0f); }
+    inline juce::uint32 u (Colour c) { return c.getARGB(); }
+    /** Ganzes Design aus einer Grundfarbe: dunkel oder hell, Akzente im Farbkreis verteilt */
+    inline Pal fromBase (Colour base, bool light, const Pal& keep)
+    {
+        Pal p = keep; const float h = base.getHue();
+        if (! light)
+        {
+            p.c[0] = u (hsv (h, 0.45f, 0.15f)); p.c[1] = u (hsv (h, 0.40f, 0.24f)); p.c[2] = u (hsv (h, 0.50f, 0.07f)); p.c[3] = u (hsv (h, 0.35f, 0.34f));
+            p.c[4] = u (hsv (h, 0.05f, 0.97f)); p.c[5] = u (hsv (h, 0.18f, 0.74f));
+        }
+        else
+        {
+            p.c[0] = u (hsv (h, 0.08f, 0.88f)); p.c[1] = u (hsv (h, 0.10f, 0.80f)); p.c[2] = u (hsv (h, 0.04f, 0.97f)); p.c[3] = u (hsv (h, 0.12f, 0.68f));
+            p.c[4] = u (hsv (h, 0.35f, 0.12f)); p.c[5] = u (hsv (h, 0.18f, 0.40f));
+        }
+        p.c[6] = u (hsv (0.98f, 0.75f, light ? 0.85f : 1.0f));
+        const float s = light ? 0.85f : 0.7f, v = light ? 0.72f : 1.0f;
+        const float off[5] = { 0.45f, 0.75f, 0.12f, 0.06f, 0.0f };
+        for (int a = 0; a < 5; ++a) p.c[7 + a] = u (hsv (h + off[a], s, v));
+        return p;
+    }
+    /** Akzente neu im Farbkreis, ausgehend vom Kick-Akzent */
+    inline Pal scheme (const Pal& in, int kind)
+    {
+        Pal p = in; const Colour k (in.c[11]); const float h = k.getHue(), s = k.getSaturation(), v = k.getBrightness();
+        static const float sets[3][4] = { { -0.08f, -0.04f, 0.04f, 0.08f }, { 0.5f, 0.46f, 0.54f, 0.04f }, { 0.333f, 0.667f, 0.333f + 0.04f, 0.667f - 0.04f } };
+        const int map[4] = { 7, 8, 9, 10 };
+        for (int i = 0; i < 4; ++i) p.c[map[i]] = u (hsv (h + sets[kind][i], s, v));
+        return p;
+    }
+    inline Pal swapLight (const Pal& in)
+    {
+        Pal p = in;
+        for (int i = 0; i < 6; ++i) { const Colour c (in.c[i]); p.c[i] = u (hsv (c.getHue(), c.getSaturation() * 0.6f, 1.0f - c.getBrightness() * 0.95f)); }
+        return p;
+    }
+    inline Pal moreContrast (const Pal& in)
+    {
+        Pal p = in; const Colour bg (in.c[0]); const bool dark = bg.getBrightness() < 0.5f;
+        for (int slot : { 4, 5 })
+        {
+            Colour c (p.c[slot]); const float want = slot == 4 ? 7.0f : 4.5f;
+            for (int k = 0; k < 40 && theme::contrast (c, bg) < want; ++k) c = dark ? c.brighter (0.08f) : c.darker (0.08f);
+            p.c[slot] = c.getARGB();
+        }
+        return p;
+    }
+}
+
+/** Liste aller Designs: fertige, live, eigene. Klick waehlt. */
+class DesignList : public juce::Component
+{
+public:
+    explicit DesignList (Ed& ed) : d (ed) { refresh(); }
+    struct Row { String title; int builtin = -1; juce::File file; bool header = false; };
+    std::vector<Row> rows;
+    void refresh()
+    {
+        rows.clear();
+        rows.push_back ({ U ("Fertige Designs"), -1, {}, true });
+        for (int i = 0; i < NUM_PLAIN_THEMES; ++i) rows.push_back ({ U (themeDef (i).name), i, {}, false });
+        rows.push_back ({ U ("Live-Designs"), -1, {}, true });
+        for (int i = NUM_PLAIN_THEMES; i < NUM_THEMES; ++i) rows.push_back ({ U (themeDef (i).name), i, {}, false });
+        rows.push_back ({ U ("Eigene Designs"), -1, {}, true });
+        for (auto& f : theme::userFiles()) rows.push_back ({ f.getFileNameWithoutExtension(), -1, f, false });
+        setSize (getWidth(), (int) rows.size() * 24 + 4);
+        repaint();
+    }
+    void paint (Graphics& g) override
+    {
+        for (size_t i = 0; i < rows.size(); ++i)
+        {
+            const auto& r = rows[i]; Rectangle<int> b (0, (int) i * 24, getWidth(), 24);
+            if (r.header) { g.setColour (d.acc); g.setFont (theme::font (12.0f, true)); g.drawText (r.title.toUpperCase(), b.withTrimmedLeft (6), juce::Justification::bottomLeft, false); continue; }
+            const bool sel = r.builtin >= 0 ? r.builtin == theme::current : (theme::current < 0 && r.title == juce::File::createLegalFileName (theme::currentName));
+            if (sel) { g.setColour (d.acc.withAlpha (0.25f)); g.fillRoundedRectangle (b.toFloat().reduced (1), 4.0f); }
+            juce::uint32 cols[3] { 0, 0, 0 };
+            if (r.builtin >= 0) { const auto& t = themeDef (r.builtin); cols[0] = t.plate; cols[1] = t.accent[0]; cols[2] = t.accent[4]; }
+            for (int k = 0; k < 3; ++k) if (cols[k] != 0) { g.setColour (Colour (cols[k])); g.fillRoundedRectangle ((float) (8 + k * 12), (float) b.getY() + 6.0f, 10.0f, 12.0f, 2.0f); }
+            g.setColour (theme::ink); g.setFont (theme::font (13.5f, sel));
+            g.drawText (r.title, b.withTrimmedLeft (r.builtin >= 0 ? 50 : 14), juce::Justification::centredLeft, true);
+        }
+    }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        const int i = e.y / 24; if (i < 0 || i >= (int) rows.size() || rows[(size_t) i].header) return;
+        const auto& r = rows[(size_t) i];
+        if (r.builtin >= 0) theme::apply (r.builtin); else theme::applyUser (r.file);
+        theme::saveChoice();
+        if (onPick) onPick();
+        repaint();
+    }
+    std::function<void()> onPick;
+private:
+    Ed& d;
+};
+
+class DesignerPage : public Ticking, private juce::ChangeListener
+{
+public:
+    explicit DesignerPage (Ed& ed) : d (ed), list (ed), picker (juce::ColourSelector::showColourAtTop | juce::ColourSelector::showSliders | juce::ColourSelector::showColourspace)
+    {
+        view.setViewedComponent (&list, false); view.setScrollBarsShown (true, false);
+        addAndMakeVisible (view);
+        list.onPick = [this] { nameEd.setText (theme::current < 0 ? theme::currentName : U ("Mein Design"), false); syncPicker(); refreshControls(); };
+        nameEd.setText (theme::current < 0 ? theme::currentName : U ("Mein Design"), false);
+        nameEd.setColour (juce::TextEditor::backgroundColourId, theme::well); nameEd.setColour (juce::TextEditor::textColourId, theme::ink);
+        nameEd.setColour (juce::TextEditor::outlineColourId, theme::line); nameEd.setFont (theme::font (15.0f));
+        addAndMakeVisible (nameEd);
+        hexEd.setColour (juce::TextEditor::backgroundColourId, theme::well); hexEd.setColour (juce::TextEditor::textColourId, theme::ink);
+        hexEd.setColour (juce::TextEditor::outlineColourId, theme::line); hexEd.setFont (theme::font (15.0f));
+        hexEd.setInputRestrictions (7, "#0123456789abcdefABCDEF");
+        hexEd.onReturnKey = [this] { auto t = hexEd.getText().removeCharacters ("#"); if (t.length() == 6) setSlot (slot, (juce::uint32) (0xff000000u | (juce::uint32) t.getHexValue32())); syncPicker(); };
+        hexEd.onFocusLost = hexEd.onReturnKey;
+        addAndMakeVisible (hexEd);
+        picker.setColour (juce::ColourSelector::backgroundColourId, juce::Colours::transparentBlack);
+        picker.addChangeListener (this);
+        addAndMakeVisible (picker);
+
+        const auto btn = [this] (juce::TextButton& b, const char* text, std::function<void()> fn)
+        {
+            b.setButtonText (U (text)); b.onClick = std::move (fn);
+            b.setColour (juce::TextButton::buttonColourId, theme::well); b.setColour (juce::TextButton::textColourOffId, theme::ink); b.setColour (juce::ComboBox::outlineColourId, theme::line);
+            addAndMakeVisible (b);
+        };
+        btn (saveB, "Speichern", [this] { save(); });
+        btn (delB, "Löschen", [this] { if (theme::current < 0) { theme::userFile (theme::currentName).deleteFile(); theme::apply (0); theme::saveChoice(); list.refresh(); nameEd.setText (U ("Mein Design")); syncPicker(); refreshControls(); } });
+        btn (expB, "Exportieren", [this] { exportDesign(); });
+        btn (impB, "Importieren", [this] { importDesign(); });
+        btn (baseDark, "Dunkel aus Farbe", [this] { change (design::fromBase (Colour (theme::pal.c[slot]), false, theme::pal)); });
+        btn (baseLight, "Hell aus Farbe", [this] { change (design::fromBase (Colour (theme::pal.c[slot]), true, theme::pal)); });
+        btn (analog, "Akzente analog", [this] { change (design::scheme (theme::pal, 0)); });
+        btn (compl_, "Komplementär", [this] { change (design::scheme (theme::pal, 1)); });
+        btn (triad, "Triade", [this] { change (design::scheme (theme::pal, 2)); });
+        btn (swapB, "Hell / Dunkel tauschen", [this] { change (design::swapLight (theme::pal)); });
+        btn (contrastB, "Mehr Kontrast", [this] { change (design::moreContrast (theme::pal)); });
+        btn (randomB, "Zufall", [this]
+        {
+            juce::Random r; auto p = design::fromBase (design::hsv (r.nextFloat(), 0.8f, 1.0f), r.nextFloat() < 0.2f, theme::pal);
+            p.live.style = r.nextInt (tk::live::NUM_STYLES); p.live.seed = r.nextInt (999); change (p);
+        });
+        btn (undoB, "Rückgängig", [this] { if (! history().empty()) { auto p = history().back(); history().pop_back(); toOwn(); theme::applyPal (p); syncPicker(); refreshControls(); dirty = true; } });
+        btn (seedB, "Neues Muster", [this] { auto p = theme::pal; p.live.seed = juce::Random().nextInt (9999); change (p); });
+
+        for (int st = 0; st < tk::live::NUM_STYLES; ++st)
+        {
+            auto b = std::make_unique<juce::TextButton> (U (tk::live::styleName (st)));
+            b->onClick = [this, st] { auto p = theme::pal; p.live.style = st; if (st != 0 && p.live.amount < 0.1f) p.live.amount = 0.6f; change (p); };
+            addAndMakeVisible (*b); styleBtns.push_back (std::move (b));
+        }
+        for (int i = 0; i < 3; ++i)
+        {
+            static const int fps[3] = { 0, 15, 30 };
+            auto b = std::make_unique<juce::TextButton> (i == 0 ? U ("Steht still") : String (fps[i]) + U (" Bilder/s"));
+            b->onClick = [this, i] { theme::liveFps = fps[i]; theme::saveChoice(); refreshControls(); };
+            addAndMakeVisible (*b); fpsBtns.push_back (std::move (b));
+        }
+        const auto slider = [this] (juce::Slider& sl, double lo, double hi, std::function<void (theme::Pal&, float)> fn)
+        {
+            sl.setSliderStyle (juce::Slider::LinearHorizontal); sl.setTextBoxStyle (juce::Slider::TextBoxRight, false, 52, 20);
+            sl.setRange (lo, hi, 0.01);
+            sl.setColour (juce::Slider::trackColourId, d.acc); sl.setColour (juce::Slider::backgroundColourId, theme::well);
+            sl.setColour (juce::Slider::textBoxTextColourId, theme::ink); sl.setColour (juce::Slider::textBoxOutlineColourId, theme::line);
+            sl.onValueChange = [this, &sl, fn] { if (quiet) return; auto p = theme::pal; fn (p, (float) sl.getValue()); change (p, false); };
+            addAndMakeVisible (sl);
+        };
+        slider (speedS, 0.1, 3.0, [] (theme::Pal& p, float v) { p.live.speed = v; });
+        slider (reactS, 0.0, 1.0, [] (theme::Pal& p, float v) { p.live.react = v; });
+        slider (amountS, 0.0, 1.0, [] (theme::Pal& p, float v) { p.live.amount = v; });
+        syncPicker(); refreshControls();
+    }
+    ~DesignerPage() override { picker.removeChangeListener (this); if (dirty) autosave(); }
+
+    static std::vector<theme::Pal>& history() { static std::vector<theme::Pal> h; return h; }
+    /** Aenderung am Design: Schritt fuer Rueckgaengig merken, als eigenes Design weiterfuehren */
+    void change (const theme::Pal& p, bool sync = true)
+    {
+        const auto now = juce::Time::getMillisecondCounter();
+        if (now - lastPush > 600) { history().push_back (theme::pal); if (history().size() > 60) history().erase (history().begin()); }
+        lastPush = now;
+        toOwn(); theme::applyPal (p); dirty = true;
+        if (sync) syncPicker();
+        refreshControls();
+    }
+    void toOwn()
+    {
+        if (theme::current >= 0 || theme::currentName.isEmpty())
+        {
+            theme::current = -1;
+            theme::currentName = nameEd.getText().trim().isNotEmpty() ? nameEd.getText().trim() : U ("Mein Design");
+        }
+    }
+    void setSlot (int i, juce::uint32 c) { auto p = theme::pal; p.c[i] = c; change (p, false); }
+    void changeListenerCallback (juce::ChangeBroadcaster*) override
+    {
+        if (quiet) return;
+        setSlot (slot, picker.getCurrentColour().withAlpha (1.0f).getARGB());
+        hexEd.setText ("#" + picker.getCurrentColour().toDisplayString (false), false);
+    }
+    void syncPicker()
+    {
+        quiet = true;
+        picker.setCurrentColour (Colour (theme::pal.c[slot]), juce::dontSendNotification);
+        hexEd.setText ("#" + Colour (theme::pal.c[slot]).toDisplayString (false), false);
+        quiet = false;
+    }
+    void refreshControls()
+    {
+        quiet = true;
+        speedS.setValue (theme::pal.live.speed, juce::dontSendNotification); reactS.setValue (theme::pal.live.react, juce::dontSendNotification);
+        amountS.setValue (theme::pal.live.amount, juce::dontSendNotification);
+        quiet = false;
+        for (int st = 0; st < (int) styleBtns.size(); ++st)
+        {
+            const bool on = st == theme::pal.live.style;
+            styleBtns[(size_t) st]->setColour (juce::TextButton::buttonColourId, on ? Colour (theme::pal.c[11]) : theme::well);
+            styleBtns[(size_t) st]->setColour (juce::TextButton::textColourOffId, on ? Colour (theme::pal.c[2]) : theme::ink);
+            styleBtns[(size_t) st]->setColour (juce::ComboBox::outlineColourId, theme::line);
+        }
+        static const int fps[3] = { 0, 15, 30 };
+        for (int i = 0; i < 3; ++i)
+        {
+            const bool on = theme::liveFps == fps[i];
+            fpsBtns[(size_t) i]->setColour (juce::TextButton::buttonColourId, on ? Colour (theme::pal.c[11]) : theme::well);
+            fpsBtns[(size_t) i]->setColour (juce::TextButton::textColourOffId, on ? Colour (theme::pal.c[2]) : theme::ink);
+            fpsBtns[(size_t) i]->setColour (juce::ComboBox::outlineColourId, theme::line);
+        }
+        repaint();
+    }
+    void autosave()
+    {
+        if (theme::current >= 0) return;
+        theme::saveUser (theme::pal, theme::currentName); theme::saveChoice(); dirty = false;
+    }
+    void save()
+    {
+        const auto n = nameEd.getText().trim();
+        if (n.isEmpty()) return;
+        // Speichern unter neuem Namen: alte Arbeitskopie bleibt, neues Design wird aktiv
+        theme::current = -1; theme::currentName = n;
+        theme::saveUser (theme::pal, n); theme::saveChoice(); dirty = false;
+        list.refresh(); status = U ("Gespeichert: ") + n; repaint();
+    }
+    void exportDesign()
+    {
+        chooser = std::make_unique<juce::FileChooser> (U ("Design exportieren"), juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile (nameEd.getText() + ".tkdesign"), "*.tkdesign");
+        chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting, [sp = SafePointer<DesignerPage> (this)] (const juce::FileChooser& c)
+        {
+            if (sp == nullptr || c.getResult() == juce::File()) return;
+            sp->status = theme::toXml (theme::pal, sp->nameEd.getText())->writeTo (c.getResult().withFileExtension ("tkdesign")) ? U ("Exportiert.") : U ("Export fehlgeschlagen.");
+            sp->repaint();
+        });
+    }
+    void importDesign()
+    {
+        chooser = std::make_unique<juce::FileChooser> (U ("Design importieren"), juce::File::getSpecialLocation (juce::File::userDocumentsDirectory), "*.tkdesign");
+        chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [sp = SafePointer<DesignerPage> (this)] (const juce::FileChooser& c)
+        {
+            if (sp == nullptr || ! c.getResult().existsAsFile()) return;
+            auto x = juce::XmlDocument::parse (c.getResult()); theme::Pal p; String n;
+            if (x == nullptr || ! theme::fromXml (*x, p, n)) { sp->status = U ("Das ist keine Design-Datei."); sp->repaint(); return; }
+            if (n.isEmpty()) n = c.getResult().getFileNameWithoutExtension();
+            theme::saveUser (p, n); theme::applyUser (theme::userFile (n)); theme::saveChoice();
+            sp->nameEd.setText (n, false); sp->list.refresh(); sp->syncPicker(); sp->refreshControls(); sp->status = U ("Importiert: ") + n;
+        });
+    }
+
+    Rectangle<int> slotRow (int i) const { return Rectangle<int> (slotsArea.getX(), slotsArea.getY() + i * 30, slotsArea.getWidth(), 28); }
+    void resized() override
+    {
+        auto b = getLocalBounds();
+        auto left = b.removeFromLeft (250); b.removeFromLeft (12);
+        auto lb = left; lb.removeFromTop (4);
+        auto bottomL = lb.removeFromBottom (140);
+        view.setBounds (lb); list.setSize (lb.getWidth() - 10, list.getHeight());
+        nameEd.setBounds (bottomL.removeFromTop (32)); bottomL.removeFromTop (6);
+        auto r1 = bottomL.removeFromTop (32); saveB.setBounds (r1.removeFromLeft (r1.getWidth() / 2).withTrimmedRight (3)); delB.setBounds (r1.withTrimmedLeft (3)); bottomL.removeFromTop (6);
+        auto r2 = bottomL.removeFromTop (32); expB.setBounds (r2.removeFromLeft (r2.getWidth() / 2).withTrimmedRight (3)); impB.setBounds (r2.withTrimmedLeft (3));
+        statusArea = bottomL;
+
+        auto mid = b.removeFromLeft (330); b.removeFromLeft (12);
+        mid.removeFromTop (24);
+        slotsArea = mid.removeFromTop (theme::NUM_SLOTS * 30); mid.removeFromTop (10);
+        toolsTitle = mid.removeFromTop (20);
+        juce::TextButton* tools[10] = { &baseDark, &baseLight, &analog, &compl_, &triad, &swapB, &contrastB, &randomB, &undoB, &seedB };
+        for (int i = 0; i < 10; i += 2)
+        {
+            auto row = mid.removeFromTop (32); mid.removeFromTop (4);
+            tools[i]->setBounds (row.removeFromLeft (row.getWidth() / 2).withTrimmedRight (3)); tools[i + 1]->setBounds (row.withTrimmedLeft (3));
+        }
+
+        auto right = b;
+        pickerTitle = right.removeFromTop (20);
+        auto pr = right.removeFromTop (250);
+        hexEd.setBounds (pr.removeFromRight (120).removeFromTop (32));
+        pr.removeFromRight (8);
+        picker.setBounds (pr);
+        right.removeFromTop (10);
+        liveTitle = right.removeFromTop (22);
+        auto st = right.removeFromTop (64); const int bw = st.getWidth() / 4;
+        for (int i = 0; i < (int) styleBtns.size(); ++i) styleBtns[(size_t) i]->setBounds (st.getX() + (i % 4) * bw, st.getY() + (i / 4) * 32, bw - 4, 28);
+        right.removeFromTop (6);
+        for (auto* sl : { &speedS, &reactS, &amountS }) { auto row = right.removeFromTop (30); sliderLabels.push_back (row.removeFromLeft (90)); sl->setBounds (row); }
+        auto fr = right.removeFromTop (32); right.removeFromTop (6);
+        for (auto& x : fpsBtns) x->setBounds (fr.removeFromLeft (fr.getWidth() / 3 + 1).withTrimmedRight (4));
+        seedArea = fr;
+        previewArea = right.reduced (0, 4);
+    }
+    void paint (Graphics& g) override
+    {
+        const auto& P = theme::pal;
+        const auto title = [&] (Rectangle<int> r, const String& t) { g.setColour (Colour (P.c[11])); g.setFont (theme::font (12.5f, true)); g.drawText (t.toUpperCase(), r, juce::Justification::centredLeft, false); };
+        title (Rectangle<int> (slotsArea.getX(), slotsArea.getY() - 22, 300, 20), U ("Farben"));
+        title (toolsTitle, U ("Werkzeuge"));
+        title (pickerTitle, U ("Farbe: ") + U (theme::slotName (slot)));
+        title (liveTitle, U ("Live-Hintergrund"));
+        for (int i = 0; i < theme::NUM_SLOTS; ++i)
+        {
+            auto r = slotRow (i).toFloat();
+            if (i == slot) { g.setColour (Colour (P.c[11]).withAlpha (0.25f)); g.fillRoundedRectangle (r, 5.0f); }
+            g.setColour (Colour (P.c[i])); g.fillRoundedRectangle (r.getX() + 4, r.getY() + 4, 36, r.getHeight() - 8, 4.0f);
+            g.setColour (theme::line); g.drawRoundedRectangle (r.getX() + 4, r.getY() + 4, 36, r.getHeight() - 8, 4.0f, 1.0f);
+            g.setColour (theme::ink); g.setFont (theme::font (13.5f, i == slot));
+            g.drawText (U (theme::slotName (i)), r.withTrimmedLeft (50), juce::Justification::centredLeft, false);
+            g.setColour (theme::dim); g.setFont (theme::font (12.5f));
+            g.drawText ("#" + Colour (P.c[i]).toDisplayString (false), r.withTrimmedRight (8), juce::Justification::centredRight, false);
+        }
+        static const char* sl[3] = { "Tempo", "Reaktion", "Stärke" };
+        for (size_t i = 0; i < sliderLabels.size() && i < 3; ++i) { g.setColour (theme::dim); g.setFont (theme::font (13.0f)); g.drawText (U (sl[i]), sliderLabels[i], juce::Justification::centredLeft, false); }
+        g.setColour (theme::dim); g.setFont (theme::font (12.0f));
+        g.drawFittedText (status.isNotEmpty() ? status : U ("Änderungen gelten sofort und werden als eigenes Design gesichert."), statusArea, juce::Justification::topLeft, 3);
+        paintPreview (g);
+    }
+    /** Kleine Vorschau mit Lesbarkeit: so sehen Flaechen, Knopf, Kurve und Text im Design aus */
+    void paintPreview (Graphics& g)
+    {
+        const auto& P = theme::pal; auto b = previewArea.toFloat();
+        if (b.getHeight() < 40) return;
+        g.setColour (Colour (P.c[1]).withAlpha (0.5f)); g.fillRoundedRectangle (b, 8.0f);
+        auto in = b.reduced (12);
+        auto well = in.removeFromLeft (in.getWidth() * 0.55f);
+        g.setColour (Colour (P.c[2])); g.fillRoundedRectangle (well, 6.0f);
+        Path p; for (int i = 0; i <= 80; ++i) { const float x = (float) i / 80.0f, y = std::exp (-x * 4.0f) * 0.8f * std::cos (x * 30.0f) * 0.5f + 0.5f;
+            const float px = well.getX() + 8 + x * (well.getWidth() - 16), py = well.getBottom() - 8 - y * (well.getHeight() - 16); if (i == 0) p.startNewSubPath (px, py); else p.lineTo (px, py); }
+        for (int a = 0; a < 3; ++a) { g.setColour (Colour (P.c[a == 0 ? 7 : a == 1 ? 8 : 11]).withAlpha (a == 2 ? 1.0f : 0.5f)); g.strokePath (p, juce::PathStrokeType (2.0f), juce::AffineTransform::translation (0, (float) (a - 2) * 6.0f)); }
+        in.removeFromLeft (12);
+        const float ratio = theme::contrast (Colour (P.c[4]), Colour (P.c[0])), ratio2 = theme::contrast (Colour (P.c[5]), Colour (P.c[0]));
+        g.setColour (Colour (P.c[4])); g.setFont (theme::font (15.0f, true)); g.drawText (U ("Schrift ") + String (ratio, 1) + ":1", in.removeFromTop (22), juce::Justification::centredLeft, false);
+        g.setColour (Colour (P.c[5])); g.setFont (theme::font (13.0f)); g.drawText (U ("Leise Schrift ") + String (ratio2, 1) + ":1", in.removeFromTop (20), juce::Justification::centredLeft, false);
+        const bool ok = ratio >= 4.5f && ratio2 >= 3.0f;
+        g.setColour (ok ? Colour (P.c[11]) : Colour (P.c[6])); g.setFont (theme::font (12.5f, true));
+        g.drawFittedText (ok ? U ("Gut lesbar.") : U ("Zu wenig Kontrast: \"Mehr Kontrast\" hilft."), in.removeFromTop (34).toNearestInt(), juce::Justification::topLeft, 2);
+        auto knob = in.removeFromTop (juce::jmin (in.getHeight(), 60.0f)).withWidth (60.0f);
+        Path arc; arc.addCentredArc (knob.getCentreX(), knob.getCentreY(), 24, 24, 0, -2.36f, 2.36f, true);
+        g.setColour (Colour (P.c[2])); g.strokePath (arc, juce::PathStrokeType (4.0f));
+        Path arc2; arc2.addCentredArc (knob.getCentreX(), knob.getCentreY(), 24, 24, 0, -2.36f, 0.9f, true);
+        g.setColour (Colour (P.c[11])); g.strokePath (arc2, juce::PathStrokeType (4.0f));
+        g.setColour (Colour (P.c[1])); g.fillEllipse (knob.withSizeKeepingCentre (34, 34));
+    }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        for (int i = 0; i < theme::NUM_SLOTS; ++i) if (slotRow (i).contains (e.getPosition())) { slot = i; d.e.designSlot = i; syncPicker(); repaint(); return; }
+    }
+    void tick() override
+    {
+        // geaenderte Designs nach kurzer Ruhe sichern
+        if (dirty && juce::Time::getMillisecondCounter() - lastPush > 1500) autosave();
+    }
+private:
+    Ed& d; int slot = juce::jlimit (0, theme::NUM_SLOTS - 1, d.e.designSlot);
+    DesignList list; juce::Viewport view;
+    juce::ColourSelector picker; juce::TextEditor nameEd, hexEd;
+    juce::TextButton saveB, delB, expB, impB, baseDark, baseLight, analog, compl_, triad, swapB, contrastB, randomB, undoB, seedB;
+    std::vector<std::unique_ptr<juce::TextButton>> styleBtns, fpsBtns;
+    juce::Slider speedS, reactS, amountS;
+    std::vector<Rectangle<int>> sliderLabels;
+    Rectangle<int> slotsArea, toolsTitle, pickerTitle, liveTitle, statusArea, previewArea, seedArea;
+    std::unique_ptr<juce::FileChooser> chooser;
+    String status; bool quiet = false, dirty = false; juce::uint32 lastPush = 0;
+};
+
 // ---------------- Kopfzeile ------------------------------------------------
 class TopBar : public Ticking
 {
@@ -3406,6 +3881,83 @@ private:
     float peakL = 0, peakR = 0, shownL = -1, shownR = -1; int shownNote = -2;
 };
 
+// ---------------- Live-Hintergrund -----------------------------------------
+/** Bewegter Hintergrund des Designs. Rechnet in kleiner Aufloesung und wird weich hochskaliert. */
+struct LiveBg
+{
+    static constexpr int W = 200, H = 150;
+    juce::Image img { juce::Image::ARGB, W, H, true };
+    tk::live::Skin skin; tk::live::Field fa, fb; tk::live::Motion motion;
+    tk::LiveDef def; juce::uint32 key = 0; int seen = -1, frame = 0; float lastLevel = 0, slow = 0; juce::Random rng;
+    bool on() const { return def.style != tk::live::OFF && def.amount > 0.001f; }
+    bool moving() const { return on() && theme::liveFps > 0 && skin.reactive; }
+    /** Liest das aktuelle Design. Felder werden nur neu gerechnet, wenn sich Stil oder Startwert aendern. */
+    void sync()
+    {
+        if (seen == theme::version) return;
+        seen = theme::version; def = theme::pal.live;
+        const auto& c = theme::pal.c;
+        skin = tk::live::makeSkin (def.style, c[0], c[1], c[11], c[8], c[7], def.seed);
+        skin.speed *= def.speed;
+        const juce::uint32 k = (juce::uint32) def.style * 7919u + (juce::uint32) def.seed;
+        if (k != key || fa.w == 0) { key = k; fa = tk::live::makeField (skin, W, H, 0); fb = skin.reactive ? tk::live::makeField (skin, W, H, 1) : fa; }
+        draw();
+    }
+    void draw()
+    {
+        if (! on()) return;
+        std::vector<juce::uint32> px ((size_t) (W * H));
+        tk::live::Motion still; still.time = motion.time;
+        tk::live::render (skin, fa, fb, moving() ? motion : still, def.react, px.data());
+        const juce::uint32 base = theme::pal.c[0];
+        juce::Image::BitmapData bd (img, juce::Image::BitmapData::writeOnly);
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x)
+            {
+                const juce::uint32 v = tk::live::mixCol (base, px[(size_t) (y * W + x)], def.amount);
+                reinterpret_cast<juce::PixelARGB*> (bd.getPixelPointer (x, y))->setARGB (255, (juce::uint8) (v >> 16), (juce::uint8) (v >> 8), (juce::uint8) v);
+            }
+    }
+    /** Ein Schritt bei 30 Bildern je Sekunde. true = neu zeichnen. */
+    bool step (float level)
+    {
+        if (! moving()) return false;
+        const float dt = 1.0f / 30.0f;
+        motion.time += dt;
+        // Kick erkennen: Pegel springt deutlich ueber den langsamen Mittelwert
+        slow += (level - slow) * 0.08f;
+        if (level > slow * 1.6f + 0.08f && level > lastLevel + 0.05f && motion.pulse < 0.5f)
+        {
+            motion.pulse = 1.0f;
+            for (auto& w : motion.waves) if (w.age >= 1.0f) { w = { rng.nextFloat() * 260.0f - 130.0f, rng.nextFloat() * 160.0f - 80.0f, 0.0f }; break; }
+        }
+        lastLevel = level;
+        motion.level += (juce::jmin (1.0f, level) - motion.level) * 0.2f;
+        motion.pulse *= 0.86f;
+        for (auto& w : motion.waves) if (w.age < 1.0f) w.age = juce::jmin (1.0f, w.age + dt * 0.9f);
+        if (theme::liveFps < 30 && (++frame & 1)) return false;
+        draw();
+        return true;
+    }
+    void paint (Graphics& g, Rectangle<float> area)
+    {
+        if (! on()) return;
+        g.setImageResamplingQuality (Graphics::mediumResamplingQuality);
+        g.drawImage (img, area);
+        if (skin.stars)
+        {
+            // Sterne wie bei Dark Matter: funkeln, leuchten mit der Kick auf
+            juce::Random r (def.seed * 31 + 5);
+            for (int i = 0; i < 90; ++i)
+            {
+                const float x = area.getX() + r.nextFloat() * area.getWidth(), y = area.getY() + r.nextFloat() * area.getHeight(), sz = 1.0f + r.nextFloat() * 2.2f, ph = r.nextFloat() * 6.28f;
+                const float a = juce::jlimit (0.0f, 1.0f, (0.25f + 0.3f * std::sin (motion.time * 1.7f + ph) + def.react * (0.4f * motion.level + 0.6f * motion.pulse)) * def.amount);
+                g.setColour (Colour (0xffffffff).withAlpha (a)); g.fillEllipse (x, y, sz, sz);
+            }
+        }
+    }
+};
+
 // ---------------- Hauptfenster ---------------------------------------------
 TekkforgeEditor::TekkforgeEditor (TekkforgeProcessor& p) : AudioProcessorEditor (p), proc (p)
 {
@@ -3422,6 +3974,7 @@ TekkforgeEditor::TekkforgeEditor (TekkforgeProcessor& p) : AudioProcessorEditor 
     update->fill = [this] { return theme::accent ((int) proc.rawValue (G_MODE)); };
     update->text = [] { return theme::well; };
     addChildComponent (*update);
+    live = std::make_unique<LiveBg>();
     setSize (1280, 960);
     rebuild();
     startTimerHz (30);
@@ -3429,7 +3982,7 @@ TekkforgeEditor::TekkforgeEditor (TekkforgeProcessor& p) : AudioProcessorEditor 
 TekkforgeEditor::~TekkforgeEditor()
 {
     stopTimer();
-    top.reset(); page.reset();
+    top.reset(); page.reset(); live.reset();
     juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
     setLookAndFeel (nullptr);
 }
@@ -3439,7 +3992,7 @@ void TekkforgeEditor::rebuild()
     const int mode = (int) proc.rawValue (G_MODE);
     lastMode = mode;
     page.reset(); top.reset();
-    lastTheme = theme::current; lastSample = proc.sampleVersion.load(); lastPreviewNote = -1;
+    lastTheme = theme::version; lastSample = proc.sampleVersion.load(); lastPreviewNote = -1;
     keys->setColour (juce::MidiKeyboardComponent::whiteNoteColourId, theme::plateHi);
     keys->setColour (juce::MidiKeyboardComponent::blackNoteColourId, theme::well.getBrightness() > 0.5f ? theme::ink : theme::well);   // helles Design: dunkle Tasten
     keys->setColour (juce::MidiKeyboardComponent::keySeparatorLineColourId, theme::plate);
@@ -3447,6 +4000,7 @@ void TekkforgeEditor::rebuild()
     keys->setColour (juce::MidiKeyboardComponent::keyDownOverlayColourId, theme::accent (mode));
     keys->setColour (juce::MidiKeyboardComponent::mouseOverKeyOverlayColourId, theme::accent (mode).withAlpha (0.3f));
     ctx.reset (new Ed { *this, proc, mode, theme::accent (mode) });
+    live->sync();
     look->accent = ctx->acc;
     auto& d = *ctx;
 
@@ -3471,6 +4025,7 @@ void TekkforgeEditor::rebuild()
         case 5:  page = std::make_unique<PresetsPage> (d); break;
         case 6:  page = std::make_unique<EqPage> (d); break;
         case 7:  page = std::make_unique<KickPage> (d, waveSrc); break;
+        case 8:  page = std::make_unique<DesignerPage> (d); break;
         default: page = std::make_unique<SynthPage> (d, waveSrc, specSrc); break;
     }
     addAndMakeVisible (*page);
@@ -3479,12 +4034,14 @@ void TekkforgeEditor::rebuild()
     repaint();
 }
 
+void TekkforgeEditor::selectTheme (int i) { theme::apply (i); rebuild(); }
 void TekkforgeEditor::requestRebuild() { juce::MessageManager::callAsync ([sp = juce::Component::SafePointer<TekkforgeEditor> (this)] { if (sp != nullptr) sp->rebuild(); }); }
 void TekkforgeEditor::showPage (int p) { pageIndex = p; requestRebuild(); }
 
 void TekkforgeEditor::paint (Graphics& g)
 {
     g.fillAll (theme::plate);
+    live->paint (g, getLocalBounds().toFloat());
 }
 
 void TekkforgeEditor::resized()
@@ -3602,7 +4159,14 @@ void TekkforgeEditor::chooseImport()
 void TekkforgeEditor::timerCallback()
 {
     const int mode = (int) proc.rawValue (G_MODE);
-    if (mode != lastMode || theme::current != lastTheme || proc.sampleVersion.load() != lastSample) { rebuild(); return; }
+    // Im Designer wird nicht neu gebaut, sonst verschwindet der Farbwaehler unter der Maus. Dort wird nur neu gezeichnet.
+    if (theme::version != lastTheme && pageIndex == 8)
+    {
+        lastTheme = theme::version; ctx->acc = theme::accent (mode); look->accent = ctx->acc; live->sync(); repaint();
+    }
+    if (mode != lastMode || theme::version != lastTheme || proc.sampleVersion.load() != lastSample) { rebuild(); return; }
+    // Live-Hintergrund: Zeit, Puls bei der Kick, Ringwellen
+    if (live->step (juce::jmax (proc.meterL.load(), proc.meterR.load()))) repaint();
     if (const int fv = proc.fxVersion.load(); fv != lastFx) { lastFx = fv; if (pageIndex == 2) { rebuild(); return; } }
 
     float now[NUM_PARAMS]; proc.snapshot (now);

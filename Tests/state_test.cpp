@@ -116,6 +116,13 @@ int main()
         te->phaseResult = p.phaseCheck (KICK, 0, 1);
         std::printf ("Phasen-Check Standard-Kick: %.2f\n", te->phaseResult);
         te->kickLayer = 0; shot ("kick_page", 7);
+        for (const auto& [nm, th, pg] : std::vector<std::tuple<const char*, int, int>> { { "live_darkmatter", 8, 0 }, { "live_nordlicht", 9, 3 }, { "live_neon", 12, 7 }, { "designer", 10, 8 }, { "presets", 8, 5 } })
+        {
+            te->selectTheme (th);
+            for (int k = 0; k < 20; ++k) te->tickNow();
+            shot (nm, pg);
+        }
+        te->selectTheme (0);
         const int gt = p.addFx (1, FX_GATE); setFx (gt, 0, 6); te->fxScope = 1; te->selectedSlot = gt; shot ("fx_gate", 2);
     }
     std::printf ("%s (%d Fehler)\n", fails == 0 ? "alles ok" : "FEHLER", fails);

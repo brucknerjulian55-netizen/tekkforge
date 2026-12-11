@@ -4,14 +4,18 @@
 
 namespace tk
 {
+/** Lebendiger Hintergrund (aus julicans nano basics): Stil, Tempo, Reaktion auf Kick und Pegel, Staerke ueber dem Grund */
+struct LiveDef { int style = 0; float speed = 1.0f, react = 0.7f, amount = 0.55f; int seed = 7; };
+
 struct ThemeDef
 {
     const char* name;
     uint32_t plate, plateHi, well, line, ink, dim, hot;
     uint32_t accent[5];   // Melo, Stab, Topkick, Kickbass, Full Kick
+    LiveDef live {};
 };
 
-constexpr int NUM_THEMES = 8;
+constexpr int NUM_PLAIN_THEMES = 8, NUM_THEMES = 16;
 inline const ThemeDef& themeDef (int i)
 {
     static const ThemeDef t[NUM_THEMES] = {
@@ -23,6 +27,15 @@ inline const ThemeDef& themeDef (int i)
         { "Stahl",     0xffd9dde6, 0xffc6ccd9, 0xfff2f4f8, 0xffaab2c2, 0xff15182a, 0xff5a6176, 0xffd91f3f, { 0xff007f76, 0xff6a3fd6, 0xffb58900, 0xffd95f0e, 0xffd61f45 } },
         { "Kassette",  0xff2f2a24, 0xff453d33, 0xff1a1713, 0xff5f5546, 0xfff4ead8, 0xffbbaa90, 0xffe5533d, { 0xff6fb3a8, 0xffc58fb0, 0xffe9c46a, 0xffe08a3c, 0xffd9534f } },
         { "Mitternacht", 0xff0f1b33, 0xff1a2a4a, 0xff070e1e, 0xff31456e, 0xfff5efdf, 0xffa3a9bd, 0xffff5c5c, { 0xff8fd3c7, 0xffc6a7ff, 0xfff2d16b, 0xfff0a35e, 0xffe8c468 } },
+        // Live: bewegen sich und reagieren auf die Kick
+        { "Dark Matter", 0xff07040d, 0xff1a1030, 0xff040207, 0xff2c1d4a, 0xfff3ecff, 0xff9d8fc4, 0xffff3d6e, { 0xff3fe0ff, 0xffb06bff, 0xffffd84a, 0xffff8a3c, 0xffff2bd6 }, { 2, 1.0f, 0.8f, 0.85f, 11 } },
+        { "Nordlicht",   0xff020611, 0xff0e2236, 0xff01030a, 0xff1d3a55, 0xffe8fbff, 0xff8fb2c4, 0xffff5a7a, { 0xff00ff9c, 0xff8a2be2, 0xfff2ff7a, 0xff00b3ff, 0xff00ffb0 }, { 1, 0.8f, 0.6f, 0.65f, 2 } },
+        { "Lava",        0xff0a0200, 0xff2a0d05, 0xff050100, 0xff4a1a0a, 0xfffff0e0, 0xffc99a80, 0xffffe066, { 0xffffb347, 0xffff7043, 0xffffe066, 0xffff8c00, 0xffff2a00 }, { 1, 0.9f, 0.8f, 0.65f, 7 } },
+        { "Vapor",       0xff0d0221, 0xff23104a, 0xff070114, 0xff3b1f6e, 0xfffbeaff, 0xffb69fd6, 0xffff2f6e, { 0xff00f0ff, 0xffff00c8, 0xfff7ff3c, 0xff7b2cff, 0xffff00c8 }, { 7, 0.6f, 0.7f, 0.55f, 10 } },
+        { "Neon Cyan",   0xff04080c, 0xff0f1d26, 0xff020406, 0xff16323f, 0xffe6fdff, 0xff86aab4, 0xffff3d6e, { 0xff00e8ff, 0xffff2e9a, 0xffb6ff00, 0xffff8a3c, 0xff00e8ff }, { 3, 1.3f, 0.8f, 0.6f, 3 } },
+        { "Toxic Camo",  0xff11140e, 0xff2a3320, 0xff080a06, 0xff3f4a2c, 0xffeeffd6, 0xff9fb08a, 0xffff5a3c, { 0xff3cffb4, 0xffd0ff3c, 0xffe6ff3c, 0xffffb43c, 0xffa6ff00 }, { 4, 0.4f, 0.6f, 0.75f, 17 } },
+        { "Splitter",    0xff2b0f3a, 0xff40184f, 0xff160620, 0xff5a2a6e, 0xfffff0f6, 0xffc79ab6, 0xffffca28, { 0xffff7043, 0xffc2185b, 0xffffca28, 0xffff8a3c, 0xffff4081 }, { 5, 0.5f, 0.6f, 0.5f, 3 } },
+        { "Chrom",       0xff121316, 0xff2a2c33, 0xff08090b, 0xff3d4049, 0xfff4f5f8, 0xffa0a4ad, 0xffff4d5e, { 0xff9fe3ff, 0xffd0b8ff, 0xffffe08a, 0xffffb070, 0xffeef0f2 }, { 6, 0.6f, 0.5f, 0.6f, 4 } },
     };
     return t[i];
 }
