@@ -116,6 +116,7 @@ int main()
         te->phaseResult = p.phaseCheck (KICK, 0, 1);
         std::printf ("Phasen-Check Standard-Kick: %.2f\n", te->phaseResult);
         te->kickLayer = 0; shot ("kick_page", 7);
+        const int gt = p.addFx (1, FX_GATE); setFx (gt, 0, 6); te->fxScope = 1; te->selectedSlot = gt; shot ("fx_gate", 2);
     }
     std::printf ("%s (%d Fehler)\n", fails == 0 ? "alles ok" : "FEHLER", fails);
     return fails == 0 ? 0 : 1;
