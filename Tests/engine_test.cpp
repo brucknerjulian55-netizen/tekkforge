@@ -343,6 +343,14 @@ int main()
         const double rh = hzOf (L, 0.1f, 0.5f);
         std::printf ("Resonator A1: %.2f Hz\n", rh);
         check (std::fabs (rh - 55.0) < 1.0, "Resonator ist gestimmt");
+        {
+            kick (L, R); float v[S_COUNT]; v[S_ON] = 1; v[S_TYPE] = FX_TRANSIENT; v[S_MIX] = 1; const FxP* info = fxInfo (FX_TRANSIENT);
+            for (int k = 0; k < FX_PARAMS; ++k) v[S_P1 + k] = fxNorm (info[k], info[k].def);
+            slot->reset(); float mx = 0;
+            for (size_t i = 0; i < L.size(); i += MAX_CHUNK) { slot->process (L.data() + i, R.data() + i, MAX_CHUNK, v); mx = std::max (mx, std::fabs (slot->meter[0].load())); }
+            std::printf ("Transient: groesste Aenderung %.1f dB\n", mx);
+            check (mx > 1.0f, "Transient meldet seine Arbeit");
+        }
         // Utility mono: L == R
         kick (L, R); for (size_t i = 0; i < L.size(); ++i) R[i] = -0.5f * L[i];
         run (FX_UTILITY, { { 7, 1 } }, L, R);

@@ -175,11 +175,32 @@ int main()
             shot (nm, pg);
         }
         te->selectTheme (0);
-        for (const auto& [nm, ty] : std::vector<std::pair<const char*, int>> { { "fx_resonator", FX_RESONATOR }, { "fx_limiter", FX_LIMITER }, { "fx_utility", FX_UTILITY } })
+        p.prepareToPlay (44100, 512);
+        const auto play = [&] (int blocks)
+        {
+            // Kicks im Viertel spielen, nach jedem Block die Anzeige weiterlaufen lassen
+            juce::AudioBuffer<float> buf (2, 512);
+            for (int bI = 0; bI < blocks; ++bI)
+            {
+                juce::MidiBuffer midi; if (bI % 20 == 0) midi.addEvent (juce::MidiMessage::noteOn (1, 33, (juce::uint8) 120), 0);
+                if (bI % 20 == 12) midi.addEvent (juce::MidiMessage::noteOff (1, 33), 0);
+                buf.clear(); p.processBlock (buf, midi); te->tickNow();
+            }
+        };
+        const auto liveShot = [&] (const char* nm) { te->showPage (2); te->rebuild(); play (62);
+            auto img = ed->createComponentSnapshot (ed->getLocalBounds());
+            juce::File f (juce::String (shotDir) + "/" + nm + ".png"); f.deleteFile(); juce::FileOutputStream os (f); juce::PNGImageFormat().writeImageToStream (img, os); };
+        for (const auto& [nm, ty] : std::vector<std::pair<const char*, int>> { { "fx_resonator", FX_RESONATOR }, { "fx_limiter", FX_LIMITER }, { "fx_utility", FX_UTILITY },
+                                                                              { "fx_comp", FX_COMP }, { "fx_ott", FX_OTT }, { "fx_transient", FX_TRANSIENT }, { "fx_dimension", FX_DIMENSION } })
         {
             const int sl = p.addFx (1, ty); te->fxScope = 1; te->selectedSlot = sl;
             if (ty == FX_RESONATOR) setFx (sl, 2, 3);
-            shot (nm, 2); p.removeFx (sl);
+            if (ty == FX_LIMITER) setFx (sl, 0, 10);
+            if (ty == FX_COMP) { setFx (sl, 0, -30); setFx (sl, 10, 1); }
+            if (ty == FX_OTT) setFx (sl, 0, 0.8f);
+            if (ty == FX_UTILITY) setFx (sl, 2, 1.6f);
+            liveShot (nm);
+            p.removeFx (sl);
         }
         { const int fl = p.addFx (1, FX_FILTER); setFx (fl, 0, 7); setFx (fl, 1, 600); setFx (fl, 2, 0.85f); te->fxScope = 1; te->selectedSlot = fl; shot ("fx_ladder", 2);
           setFx (fl, 0, 8); shot ("fx_comb", 2); setFx (fl, 0, 10); setFx (fl, 10, 1.5f); shot ("fx_formant", 2); p.removeFx (fl); }

@@ -182,7 +182,8 @@ inline const FxP* fxInfo (int type)
     static const FxP comp[FX_PARAMS] = { {"Schwelle",-48,0,1,"dB",-18}, {"Ratio",1,20,0.5f,":1",4}, {"Attack",0.1f,100,0.4f,"ms",5},
                                          {"Release",10,800,0.4f,"ms",120}, {"Knee",0,12,1,"dB",3}, {"Makeup",-12,24,1,"dB",4},
                                          {"SC Hochpass",20,500,0.4f,"Hz",20,nullptr,"Detektor"},
-                                         {"Lookahead",0,5,1,"ms",0}, {"Erkennung",0,1,1,"",0,"Peak|RMS"}, {"Sidechain",0,4,1,"",0,"Intern|Extern|Ebene 1|Ebene 2|Ebene 3"} };
+                                         {"Lookahead",0,5,1,"ms",0}, {"Erkennung",0,1,1,"",0,"Peak|RMS"}, {"Sidechain",0,4,1,"",0,"Intern|Extern|Ebene 1|Ebene 2|Ebene 3"},
+                                         {"Stil",0,4,1,"",0,"Clean|Punch|Opto|Bus|Pumping","Charakter"}, {"Auto-Makeup",0,1,1,"",0,"Aus|An"} };
     static const FxP clip[FX_PARAMS] = { {"Drive",0,36,1,"dB",6}, {"Decke",-24,0,1,"dB",-1}, {"Weich",0,1,1,"",0.2f},
                                          {"Lowcut",20,800,0.4f,"Hz",20}, {"Ton",500,20000,0.35f,"Hz",20000}, {"Output",-24,12,1,"dB",0},
                                          {"Bereich",0,2,1,"",0,"Stereo|Mitte|Seite","Erweitert"}, {"Art",0,3,1,"",0,"Hart|Weich|Analog|Tekk","Charakter"} };

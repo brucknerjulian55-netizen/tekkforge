@@ -89,7 +89,7 @@ Bestehende Typen bleiben (Presets!), werden aufgewertet. Neue Typen werden hinte
 - [x] B3 Browser
 - [x] Verzerrung
 - [x] Filter/EQ
-- [ ] Dynamik
+- [x] Dynamik
 - [ ] Modulation/Raum/Stereo/Utility
 - [ ] Effekt-Presets und Effektkopf
 - [ ] Release 2.0.0

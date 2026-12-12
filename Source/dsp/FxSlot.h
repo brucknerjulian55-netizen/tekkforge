@@ -25,6 +25,12 @@ public:
     const std::atomic<float>* curve = nullptr;     // gezeichnete Kurve dieses Slots, FX_CURVE_POINTS Werte 0..1
     /** Messwerte fuer die Anzeige, jeder Effekt legt fest, was drin steht (z. B. 0 = Gain-Reduktion in dB) */
     std::array<std::atomic<float>, 8> meter {};
+    /** Spitzenwert halten und langsam fallen lassen, damit die Anzeige kurze Anschlaege nicht verpasst */
+    void holdMeter (int k, float v)
+    {
+        const float old = meter[(size_t) k].load (std::memory_order_relaxed);
+        meter[(size_t) k].store (std::fabs (v) >= std::fabs (old) * 0.9f ? v : old * 0.9f, std::memory_order_relaxed);
+    }
     float curveAt (float x) const                  // x 0..1, linear zwischen den Punkten
     {
         if (curve == nullptr) return x;
@@ -72,7 +78,7 @@ public:
         }
         for (auto& x : xo) x.reset();
         for (auto& e : ottEnv) e = 0;
-        tFast = tSlow = 0; duckEnv = 0; distEnv = filtEnv = compRms = 0; crushLeft[0] = 0; crushLeft[1] = 1 << 30; svf2[0].reset(); svf2[1].reset(); tapeKey = 1.0e9f; thumpKey = bumpKey = bumpFreq = -1; ringPh = 0; gateNow = 1;
+        tFast = tSlow = 0; duckEnv = 0; compSlow = 0; distEnv = filtEnv = compRms = 0; crushLeft[0] = 0; crushLeft[1] = 1 << 30; svf2[0].reset(); svf2[1].reset(); tapeKey = 1.0e9f; thumpKey = bumpKey = bumpFreq = -1; ringPh = 0; gateNow = 1;
         std::memset (shiftZ, 0, sizeof shiftZ); shiftPh[0] = shiftPh[1] = 0; shiftFb[0] = shiftFb[1] = 0;
         duckTime = 1.0e6f; lastBeat = -1.0e9; lastNotes = -1; sideOver = false;
         resonator.reset(); limiter.reset(); for (auto& c : ladder) for (auto& z : c) z = 0; for (auto& c : fsv) for (auto& f : c) f.reset(); utilBass[0].reset(); utilBass[1].reset(); dcz[0] = dcz[1] = dcx[0] = dcx[1] = 0;
@@ -131,7 +137,7 @@ public:
             case FX_TAPE:       tape (L, R, n, p); break;
             case FX_GATE:       gate (L, R, n, p); break;
             case FX_RESONATOR:  resonator.process (L, R, n, p, sr); meter[0].store (resonator.peak); break;
-            case FX_LIMITER:    limiter.process (L, R, n, p, sr); meter[0].store (limiter.gr); break;
+            case FX_LIMITER:    limiter.process (L, R, n, p, sr); holdMeter (0, limiter.gr); break;
             case FX_DIMENSION:  dimension (L, R, n, p); break;
             case FX_UTILITY:    utility (L, R, n, p); break;
             default: break;
@@ -468,7 +474,11 @@ private:
     void compressor (float* L, float* R, int n, const float* p)
     {
         const float at = std::exp (-1.0f / (p[2] * 0.001f * sr)), rl = std::exp (-1.0f / (p[3] * 0.001f * sr));
-        const float thr = p[0], ratio = p[1], knee = p[4], mk = dbToGain (p[5]);
+        const int style = (int) p[10];
+        const float thr = p[0], ratio = p[1], knee = p[4] + (style == 2 ? 6.0f : style == 3 ? 3.0f : style == 4 ? -p[4] : 0.0f);
+        const float mk = dbToGain (p[5] + (p[11] > 0.5f ? -thr * (1.0f - 1.0f / ratio) * 0.5f : 0.0f));
+        const float relSamples = p[3] * 0.001f * sr, fastRl = std::exp (-1.0f / (0.04f * sr));
+        float maxGr = 0, inPk = 0, outPk = 0;
         const bool scHp = p[6] > 21.0f, rms = p[8] > 0.5f; const int src = (int) p[9];
         const float la = std::min (p[7] * 0.001f * sr, (float) dlLen - 4.0f), rc = std::exp (-1.0f / (0.01f * sr));
         if (scHp) setLowcut (p[6]);
@@ -483,7 +493,17 @@ private:
             float over = lv - thr, red = 0;
             if (knee > 0 && std::fabs (over) < knee * 0.5f) { const float o = over + knee * 0.5f; red = (1 / ratio - 1) * o * o / (2 * knee); }
             else if (over > 0) red = (1 / ratio - 1) * over;
-            envDb = red < envDb ? at * envDb + (1 - at) * red : rl * envDb + (1 - rl) * red;
+            if (red < envDb) envDb = at * envDb + (1 - at) * red;
+            else
+                switch (style)
+                {
+                    case 1: { const float r = envDb > -3.0f ? fastRl : rl; envDb = r * envDb + (1 - r) * red; break; }   // Punch: kleine Spitzen kommen schnell zurueck
+                    case 2: { const float r = std::pow (rl, 1.0f / (1.0f - envDb / 6.0f)); envDb = r * envDb + (1 - r) * red; break; }   // Opto: je tiefer, desto langsamer
+                    case 3: { compSlow = rl * compSlow + (1 - rl) * red; const float f = fastRl * envDb + (1 - fastRl) * red; envDb = std::min (f, compSlow * 0.7f); break; }   // Bus: doppelte Release
+                    case 4: envDb = std::min (red, envDb + 40.0f / relSamples); break;                                    // Pumping: gerade in dB zurueck
+                    default: envDb = rl * envDb + (1 - rl) * red; break;
+                }
+            maxGr = std::min (maxGr, envDb); inPk = std::max (inPk, det);
             const float g = dbToGain (envDb) * mk;
             if (la >= 1.0f)
             {
@@ -494,7 +514,10 @@ private:
                 L[i] = a * g; R[i] = b * g;
             }
             else { L[i] *= g; R[i] *= g; }
+            if (style == 3) { L[i] = softClip (L[i] * 0.9f) / 0.9f; R[i] = softClip (R[i] * 0.9f) / 0.9f; }   // Bus: leichte Faerbung
+            outPk = std::max (outPk, std::max (std::fabs (L[i]), std::fabs (R[i])));
         }
+        holdMeter (0, -maxGr); meter[1].store (20.0f * std::log10 (inPk + 1e-6f)); meter[2].store (20.0f * std::log10 (outPk + 1e-6f));
     }
     void clipper (float* L, float* R, int n, const float* p)
     {
@@ -583,6 +606,7 @@ private:
         const float amt = p[0], out = dbToGain (p[5]);
         const float rel = std::exp (-1.0f / ((0.25f - 0.2f * p[4]) * sr)), atk = std::exp (-1.0f / (0.004f * sr));
         xo[0].set (p[6], sr); xo[1].set (p[6], sr); xo[2].set (p[7], sr); xo[3].set (p[7], sr);
+        float gsum[3] {};
         for (int i = 0; i < n; ++i)
         {
             float bands[2][3];
@@ -603,14 +627,17 @@ private:
                 float g = 0;
                 if (db > -18.0f) g = (db + 18.0f) * (0.25f - 1.0f) * p[9];       // abwaerts
                 else if (db > -60.0f) g = (-18.0f - db) * 0.45f * p[8];      // aufwaerts
-                const float gain = dbToGain (std::clamp (g, -36.0f, 24.0f) * amt * p[1 + k]);
+                const float gdb = std::clamp (g, -36.0f, 24.0f) * amt * p[1 + k], gain = dbToGain (gdb);
+                gsum[k] += gdb;
                 a += bands[0][k] * gain; b += bands[1][k] * gain;
             }
             L[i] = a * out; R[i] = b * out;
         }
+        for (int k = 0; k < 3; ++k) { meter[(size_t) k].store (20.0f * std::log10 (ottEnv[k] + 1.0e-5f)); meter[(size_t) (3 + k)].store (gsum[k] / (float) std::max (1, n)); }
     }
     void transient (float* L, float* R, int n, const float* p)
     {
+        tranMax = 0;
         const float fast = std::exp (-1.0f / (p[6] * 0.001f * sr)), slow = std::exp (-1.0f / (p[2] * 0.001f * sr)), out = dbToGain (p[5]);
         setLowcut (p[3]);
         for (int i = 0; i < n; ++i)
@@ -618,11 +645,13 @@ private:
             const float lv = std::max (std::fabs (L[i]), std::fabs (R[i]));
             tFast = fast * tFast + (1 - fast) * lv; tSlow = slow * tSlow + (1 - slow) * lv;
             const float d = (tFast - tSlow) / (tSlow + 1.0e-4f);
-            const float g = dbToGain (std::clamp (d > 0 ? p[0] * d * 18.0f : p[1] * (-d) * 18.0f, -24.0f, 24.0f));
+            const float gdb = std::clamp (d > 0 ? p[0] * d * 18.0f : p[1] * (-d) * 18.0f, -24.0f, 24.0f), g = dbToGain (gdb);
+            if (std::fabs (gdb) > std::fabs (tranMax)) tranMax = gdb;
             float a = L[i] * g, b = R[i] * g;
             if (p[4] > 0) { a += (softClip (a) - a) * p[4]; b += (softClip (b) - b) * p[4]; }
             L[i] = a * out; R[i] = b * out;
         }
+        holdMeter (0, tranMax); meter[1].store (20.0f * std::log10 (tSlow + 1e-6f));
     }
 public:
     /** Kennlinien des Waveshapers, auch fuer die Anzeige */
@@ -796,7 +825,7 @@ private:
     std::vector<float> dl[2];
     Comb comb[2][8]; AllPass ap[2][4];
     Svf svf[2], svf2[2]; OnePole hp[2], post[2];
-    float distEnv = 0, filtEnv = 0, compRms = 0, thumpKey = -1, bumpKey = -1, bumpFreq = -1; int crushLeft[2] { 0, 0 };
+    float tranMax = 0, compSlow = 0, distEnv = 0, filtEnv = 0, compRms = 0, thumpKey = -1, bumpKey = -1, bumpFreq = -1; int crushLeft[2] { 0, 0 };
     Biquad eq[2][3];
     Phaser phaser;
     Forge forge;

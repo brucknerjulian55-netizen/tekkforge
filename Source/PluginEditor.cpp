@@ -1827,7 +1827,7 @@ private:
 class FxVisual : public Ticking
 {
 public:
-    FxVisual (Ed& ed, int slotIndex) : d (ed), slot (slotIndex) {}
+    FxVisual (Ed& ed, int slotIndex) : d (ed), slot (slotIndex) { for (int k = 1; k < 3; ++k) hist[(size_t) k].fill (-100.0f); ottSmooth.fill (0.0f); ottSmooth[1] = ottSmooth[2] = -100.0f; }
     /** Liegt die Anzeige ueber dem Spektrum, entfaellt der Hintergrund und Baender lassen sich ziehen. */
     void attachTo (Spectrum* s) { link = s; setOpaque (false); }
     bool hitTest (int x, int y) override { return link == nullptr || ! link->tabs().contains (x, y); }
@@ -1882,7 +1882,13 @@ public:
         for (int k = 0; k < FX_PARAMS; ++k) sum += d.p.rawValue (slotParam (slot, S_P1 + k)) * (float) (k + 2);
         const int ty = type();
         const bool moving = ty == FX_CHORUS || ty == FX_FLANGER || ty == FX_PHASER || ty == FX_FILTER;
-        const bool live = ty == FX_LIMITER || ty == FX_DIMENSION || ty == FX_UTILITY || ty == FX_STEREO;
+        const bool live = ty == FX_LIMITER || ty == FX_DIMENSION || ty == FX_UTILITY || ty == FX_STEREO || ty == FX_COMP || ty == FX_OTT || ty == FX_TRANSIENT;
+        if (ty == FX_COMP || ty == FX_TRANSIENT || ty == FX_OTT)
+        {
+            const auto& m = d.p.engine.slotMeters (slot);
+            for (int k = 0; k < 6; ++k) { const float x = m[(size_t) k].load (std::memory_order_relaxed); hist[(size_t) k][(size_t) hPos] = x; ottSmooth[(size_t) k] += (x - ottSmooth[(size_t) k]) * 0.35f; }
+            hPos = (hPos + 1) % (int) hist[0].size();
+        }
         if (moving) phase += 0.033f * v (ty == FX_FILTER ? 4 : 0);
         if (ty == FX_LIMITER)
         {
@@ -2016,7 +2022,84 @@ public:
                                   return; }
             case FX_DIMENSION: case FX_UTILITY: case FX_STEREO:
                                 { paintScope (g, b); return; }
-            case FX_COMP:       { curve ([&] (float x) { const float in = -60.0f * (1 - x), ov = in - v (0), o2 = ov > 0 ? v (0) + ov / v (1) : in; return 1.0f + o2 / 60.0f; }); break; }
+            case FX_COMP:       {
+                                  // Wie Pro-C: links Kennlinie mit Live-Punkt, rechts Verlauf von Pegel (grau), Ausgang (hell) und Reduktion (rot von oben)
+                                  const float side = juce::jmin (b.getHeight(), b.getWidth() * 0.4f);
+                                  auto cb = b.removeFromLeft (side).reduced (4); b.removeFromLeft (14);
+                                  const float thr = v (0), ratio = v (1), knee = v (4);
+                                  const auto outOf = [&] (float in) { const float ov = in - thr;
+                                      if (knee > 0 && std::fabs (ov) < knee * 0.5f) { const float o = ov + knee * 0.5f; return in + (1 / ratio - 1) * o * o / (2 * knee); }
+                                      return ov > 0 ? thr + ov / ratio : in; };
+                                  g.setColour (theme::line);
+                                  for (int db = -48; db < 0; db += 12) { const float t = 1.0f + (float) db / 60.0f;
+                                      g.drawVerticalLine ((int) (cb.getX() + t * cb.getWidth()), cb.getY(), cb.getBottom()); g.drawHorizontalLine ((int) (cb.getBottom() - t * cb.getHeight()), cb.getX(), cb.getRight()); }
+                                  g.drawRect (cb, 1.0f);
+                                  g.setColour (theme::dim.withAlpha (0.4f)); g.drawLine (cb.getX(), cb.getBottom(), cb.getRight(), cb.getY(), 1.0f);
+                                  Path q;
+                                  for (int i = 0; i <= 160; ++i) { const float x = (float) i / 160.0f, in = -60.0f * (1 - x), o = outOf (in);
+                                      const float px = cb.getX() + x * cb.getWidth(), py = cb.getBottom() - juce::jlimit (0.0f, 1.0f, 1.0f + o / 60.0f) * cb.getHeight();
+                                      if (i == 0) q.startNewSubPath (px, py); else q.lineTo (px, py); }
+                                  g.setColour (d.acc); g.strokePath (q, juce::PathStrokeType (2.2f));
+                                  const float tx = cb.getX() + (1.0f + thr / 60.0f) * cb.getWidth();
+                                  g.setColour (d.acc.withAlpha (0.35f)); g.drawVerticalLine ((int) tx, cb.getY(), cb.getBottom());
+                                  const float lin = juce::jlimit (-60.0f, 0.0f, ottSmooth[1]);
+                                  if (lin > -59.0f) { const float px = cb.getX() + (1.0f + lin / 60.0f) * cb.getWidth(), py = cb.getBottom() - (1.0f + outOf (lin) / 60.0f) * cb.getHeight();
+                                      g.setColour (theme::ink); g.fillEllipse (px - 5, py - 5, 10, 10); }
+                                  // Verlauf
+                                  const int N = (int) hist[0].size();
+                                  const auto yOf = [&] (float db) { return b.getBottom() - juce::jlimit (0.0f, 1.0f, 1.0f + db / 60.0f) * b.getHeight(); };
+                                  Path pin, pout, pgr; pin.startNewSubPath (b.getX(), b.getBottom()); pgr.startNewSubPath (b.getX(), b.getY());
+                                  for (int i = 0; i < N; ++i)
+                                  {
+                                      const float x = b.getX() + b.getWidth() * (float) i / (float) (N - 1);
+                                      pin.lineTo (x, yOf (histAt (1, i)));
+                                      if (i == 0) pout.startNewSubPath (x, yOf (histAt (2, i))); else pout.lineTo (x, yOf (histAt (2, i)));
+                                      pgr.lineTo (x, b.getY() + juce::jlimit (0.0f, 1.0f, histAt (0, i) / 24.0f) * b.getHeight());
+                                  }
+                                  pin.lineTo (b.getRight(), b.getBottom()); pin.closeSubPath(); pgr.lineTo (b.getRight(), b.getY()); pgr.closeSubPath();
+                                  g.setColour (theme::dim.withAlpha (0.28f)); g.fillPath (pin);
+                                  g.setColour (theme::ink.withAlpha (0.85f)); g.strokePath (pout, juce::PathStrokeType (1.3f));
+                                  g.setColour (theme::hot.withAlpha (0.45f)); g.fillPath (pgr);
+                                  g.setColour (d.acc.withAlpha (0.6f)); g.drawHorizontalLine ((int) yOf (thr), b.getX(), b.getRight());
+                                  g.setColour (theme::ink); g.setFont (theme::font (26.0f, true));
+                                  g.drawText (String (-ottSmooth[0], 1) + " dB", b.reduced (12).removeFromTop (34), juce::Justification::topRight, false);
+                                  static const char* st[] = { "Clean", "Punch", "Opto", "Bus", "Pumping" };
+                                  g.setColour (theme::dim); g.setFont (theme::font (13.0f));
+                                  g.drawText (String (st[juce::jlimit (0, 4, (int) v (10))]) + "   " + String (ratio, 1) + ":1", b.reduced (12).removeFromTop (54).removeFromBottom (18), juce::Justification::topRight, false);
+                                  return; }
+            case FX_OTT:        {
+                                  // Wie OTT: drei Saeulen, Pegel als Balken, die Bereiche aufwaerts/abwaerts als Zonen, Gain als Pfeil
+                                  static const char* nm[] = { "Tief", "Mitte", "Hoch" };
+                                  const float w = b.getWidth() / 3.0f;
+                                  const auto yOf = [&] (float db, Rectangle<float> r) { return r.getBottom() - juce::jlimit (0.0f, 1.0f, 1.0f + db / 72.0f) * r.getHeight(); };
+                                  for (int k = 0; k < 3; ++k)
+                                  {
+                                      auto col = Rectangle<float> (b.getX() + w * (float) k, b.getY(), w, b.getHeight()).reduced (w * 0.18f, 8);
+                                      auto bar = col.withTrimmedBottom (24);
+                                      const float up = yOf (-18.0f, bar), lo = yOf (-60.0f, bar);
+                                      g.setColour (theme::hot.withAlpha (0.10f + 0.12f * v (9))); g.fillRect (bar.withBottom (up));
+                                      g.setColour (EqGraph::bandColour (2).withAlpha (0.08f + 0.12f * v (8))); g.fillRect (bar.withTop (up).withBottom (lo));
+                                      g.setColour (theme::line); g.drawRect (bar, 1.0f);
+                                      const float lv = ottSmooth[(size_t) k], gn = ottSmooth[(size_t) (3 + k)];
+                                      const float y = yOf (lv, bar);
+                                      g.setColour (d.acc.withAlpha (0.85f)); g.fillRect (bar.getX() + bar.getWidth() * 0.15f, y, bar.getWidth() * 0.35f, bar.getBottom() - y);
+                                      const float y2 = yOf (lv + gn, bar);
+                                      g.setColour (theme::ink.withAlpha (0.9f)); g.fillRect (bar.getX() + bar.getWidth() * 0.55f, y2, bar.getWidth() * 0.3f, bar.getBottom() - y2);
+                                      g.setColour (theme::ink); g.setFont (theme::font (13.0f, true));
+                                      g.drawText (String (nm[k]) + "  " + (gn >= 0 ? "+" : "") + String (gn, 1) + " dB", col.removeFromBottom (20), juce::Justification::centred, false);
+                                  }
+                                  return; }
+            case FX_TRANSIENT:  {
+                                  const int N = (int) hist[0].size(); const float cy = b.getCentreY();
+                                  Path q; q.startNewSubPath (b.getX(), cy);
+                                  for (int i = 0; i < N; ++i) q.lineTo (b.getX() + b.getWidth() * (float) i / (float) (N - 1), cy - juce::jlimit (-1.0f, 1.0f, histAt (0, i) / 24.0f) * b.getHeight() * 0.48f);
+                                  q.lineTo (b.getRight(), cy); q.closeSubPath();
+                                  g.saveState(); g.reduceClipRegion (b.withBottom (cy).toNearestInt()); g.setColour (d.acc.withAlpha (0.5f)); g.fillPath (q); g.restoreState();
+                                  g.saveState(); g.reduceClipRegion (b.withTop (cy).toNearestInt()); g.setColour (theme::hot.withAlpha (0.5f)); g.fillPath (q); g.restoreState();
+                                  g.setColour (theme::dim); g.setFont (theme::font (12.0f));
+                                  g.drawText (U ("Anschlag lauter"), b.reduced (8).removeFromTop (16), juce::Justification::topLeft, false);
+                                  g.drawText (U ("leiser"), b.reduced (8).removeFromBottom (16), juce::Justification::bottomLeft, false);
+                                  return; }
             default:
                 g.setColour (theme::dim); g.setFont (theme::font (16.0f));
                 if (type() == FX_OFF) g.drawText (U ("Wähle oben einen Effekt für diesen Slot."), b, juce::Justification::centred, false);
@@ -2034,6 +2117,8 @@ public:
 private:
     Ed& d; int slot; float last = -1, phase = 0; Spectrum* link = nullptr; int grabbed = -1;
     std::array<float, 240> grHist {}; int grPos = 0;
+    std::array<std::array<float, 240>, 6> hist {}; int hPos = 0; std::array<float, 6> ottSmooth {};
+    float histAt (int k, int i) const { return hist[(size_t) k][(size_t) ((hPos + i) % (int) hist[0].size())]; }
     /** Vektorskop aus der Probe: senkrecht Mitte, waagrecht Seite, dazu die Korrelation */
     void paintScope (Graphics& g, Rectangle<float> b)
     {
