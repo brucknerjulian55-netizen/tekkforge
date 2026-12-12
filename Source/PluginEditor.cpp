@@ -25,7 +25,8 @@ namespace theme
     inline juce::String currentName;              // Name des eigenen Designs
     inline Pal pal;
     inline int version = 0;                       // zaehlt jede Farbaenderung, die Fenster bauen dann neu
-    inline int liveFps = 30;                      // 0 = Hintergrund steht still (spart Rechenzeit), 15 oder 30
+    inline int liveFps = 30;
+    inline float uiScale = 1.0f;                  // Fenstergroesse: 0.75 bis 1.25                      // 0 = Hintergrund steht still (spart Rechenzeit), 15 oder 30
     inline juce::File baseDir() { return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("Tekkforge"); }
     inline juce::File choiceFile() { return baseDir().getChildFile ("design.txt"); }
     inline juce::File userDir() { auto d = baseDir().getChildFile ("Designs"); d.createDirectory(); return d; }
@@ -83,7 +84,7 @@ namespace theme
     inline void saveChoice()
     {
         choiceFile().getParentDirectory().createDirectory();
-        choiceFile().replaceWithText ((current >= 0 ? "b:" + juce::String (current) : "u:" + currentName) + "\nfps:" + juce::String (liveFps));
+        choiceFile().replaceWithText ((current >= 0 ? "b:" + juce::String (current) : "u:" + currentName) + "\nfps:" + juce::String (liveFps) + "\nscale:" + juce::String (uiScale, 2));
     }
     inline void loadChoice()
     {
@@ -91,6 +92,7 @@ namespace theme
         const auto lines = juce::StringArray::fromLines (choiceFile().loadFileAsString());
         const auto first = lines[0].trim();
         for (auto& l : lines) if (l.startsWith ("fps:")) liveFps = juce::jlimit (0, 30, l.substring (4).getIntValue());
+        for (auto& l : lines) if (l.startsWith ("scale:")) uiScale = juce::jlimit (0.75f, 1.25f, l.substring (6).getFloatValue());
         if (first.startsWith ("u:") && applyUser (userFile (first.substring (2)))) return;
         apply (first.startsWith ("b:") ? first.substring (2).getIntValue() : first.getIntValue());
     }
@@ -949,10 +951,38 @@ public:
         g.fillPath (p);
         g.setColour (theme::dim); g.setFont (theme::font (12.0f));
         g.drawText (String (juce::roundToInt (len * 1000.0f)) + " ms", b.removeFromBottom (14.0f), juce::Justification::bottomRight, false);
+        g.drawText (U ("Ziehen = WAV"), b.removeFromBottom (14.0f).translated (0, 14), juce::Justification::bottomLeft, false);
     }
+    // Ziehen: der Sound wird fertig gerendert und als WAV-Datei mitgenommen, z. B. direkt in die FL-Playlist
+    juce::MouseCursor getMouseCursor() override { return juce::MouseCursor::DraggingHandCursor; }
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (dragging || e.getDistanceFromDragStart() < 6) return;
+        dragging = true;
+        juce::String msg;
+        auto s = d.p.renderSound (d.p.lastNote.load() >= 0 ? d.p.lastNote.load() : (modeIsMono (d.mode) ? 29 : 60), msg);
+        if (s != nullptr && ! s->l.empty())
+        {
+            auto f = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("Tekkforge " + U (modeName (d.mode)) + " " + juce::Time::getCurrentTime().formatted ("%H%M%S") + ".wav");
+            juce::AudioBuffer<float> buf (2, (int) s->l.size());
+            buf.copyFrom (0, 0, s->l.data(), (int) s->l.size()); buf.copyFrom (1, 0, s->r.data(), (int) s->r.size());
+            if (auto os = std::unique_ptr<juce::FileOutputStream> (f.createOutputStream()))
+            {
+                juce::WavAudioFormat wav;
+                if (auto w = std::unique_ptr<juce::AudioFormatWriter> (wav.createWriterFor (os.get(), (double) s->rate, 2, 24, {}, 0)))
+                {
+                    os.release(); w->writeFromAudioSampleBuffer (buf, 0, buf.getNumSamples()); w.reset();
+                    juce::DragAndDropContainer::performExternalDragDropOfFiles ({ f.getFullPathName() }, false, this, [this] { dragging = false; });
+                    return;
+                }
+            }
+        }
+        dragging = false;
+    }
+    void mouseUp (const juce::MouseEvent&) override { dragging = false; }
 private:
     Ed& d; std::function<int (std::vector<float>&, std::vector<float>&, float&)> source;
-    std::vector<float> lo, hi; float len = 0; int seen = -1;
+    std::vector<float> lo, hi; float len = 0; int seen = -1; bool dragging = false;
 };
 
 // Baugruppe mit Titel; Inhalte werden per lay() platziert
@@ -1984,7 +2014,7 @@ public:
         prev = -1; paintAt (e);
     }
     void mouseDrag (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) paintAt (e); }
-    void mouseUp (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) d.p.auditionNow.store (true); }
+    void mouseUp (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) { d.p.auditionNow.store (true); d.p.markChanged(); } }
     void presets()
     {
         juce::PopupMenu m;
@@ -2054,6 +2084,7 @@ public:
         dragged = true;
         pt (i).store (juce::jlimit (0.0f, 1.0f, (b.getBottom() - (float) e.y) / b.getHeight())); repaint();
     }
+    void mouseUp (const juce::MouseEvent&) override { d.p.markChanged(); }
     void tick() override
     {
         // laufender Schritt im Takt des Projekts
@@ -2645,7 +2676,7 @@ public:
         }
         repaint();
     }
-    void mouseUp (const juce::MouseEvent&) override { if (on()) d.p.auditionNow.store (true); }
+    void mouseUp (const juce::MouseEvent&) override { if (on()) { d.p.auditionNow.store (true); d.p.markChanged(); } }
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
         if (! on()) return;
@@ -3564,6 +3595,13 @@ public:
             b->onClick = [this, i] { theme::liveFps = fps[i]; theme::saveChoice(); refreshControls(); };
             addAndMakeVisible (*b); fpsBtns.push_back (std::move (b));
         }
+        for (int i = 0; i < 4; ++i)
+        {
+            static const float sc[4] = { 0.75f, 0.9f, 1.0f, 1.25f };
+            auto b = std::make_unique<juce::TextButton> (String (juce::roundToInt (sc[i] * 100.0f)) + " %");
+            b->onClick = [this, i] { theme::uiScale = sc[i]; theme::saveChoice(); refreshControls(); d.e.applyScale(); };
+            addAndMakeVisible (*b); scaleBtns.push_back (std::move (b));
+        }
         const auto slider = [this] (juce::Slider& sl, double lo, double hi, std::function<void (theme::Pal&, float)> fn)
         {
             sl.setSliderStyle (juce::Slider::LinearHorizontal); sl.setTextBoxStyle (juce::Slider::TextBoxRight, false, 52, 20);
@@ -3625,6 +3663,14 @@ public:
             styleBtns[(size_t) st]->setColour (juce::TextButton::buttonColourId, on ? Colour (theme::pal.c[11]) : theme::well);
             styleBtns[(size_t) st]->setColour (juce::TextButton::textColourOffId, on ? Colour (theme::pal.c[2]) : theme::ink);
             styleBtns[(size_t) st]->setColour (juce::ComboBox::outlineColourId, theme::line);
+        }
+        for (int i = 0; i < 4; ++i)
+        {
+            static const float sc[4] = { 0.75f, 0.9f, 1.0f, 1.25f };
+            const bool on = std::abs (theme::uiScale - sc[i]) < 0.01f;
+            scaleBtns[(size_t) i]->setColour (juce::TextButton::buttonColourId, on ? Colour (theme::pal.c[11]) : theme::well);
+            scaleBtns[(size_t) i]->setColour (juce::TextButton::textColourOffId, on ? Colour (theme::pal.c[2]) : theme::ink);
+            scaleBtns[(size_t) i]->setColour (juce::ComboBox::outlineColourId, theme::line);
         }
         static const int fps[3] = { 0, 15, 30 };
         for (int i = 0; i < 3; ++i)
@@ -3713,6 +3759,9 @@ public:
         auto fr = right.removeFromTop (32); right.removeFromTop (6);
         for (auto& x : fpsBtns) x->setBounds (fr.removeFromLeft (fr.getWidth() / 3 + 1).withTrimmedRight (4));
         seedArea = fr;
+        auto sr = right.removeFromTop (32); right.removeFromTop (4);
+        scaleTitle = sr.removeFromLeft (110);
+        for (auto& x : scaleBtns) x->setBounds (sr.removeFromLeft (sr.getWidth() / 4 + 1).withTrimmedRight (4));
         previewArea = right.reduced (0, 4);
     }
     void paint (Graphics& g) override
@@ -3734,6 +3783,7 @@ public:
             g.setColour (theme::dim); g.setFont (theme::font (12.5f));
             g.drawText ("#" + Colour (P.c[i]).toDisplayString (false), r.withTrimmedRight (8), juce::Justification::centredRight, false);
         }
+        g.setColour (theme::dim); g.setFont (theme::font (13.0f)); g.drawText (U ("Fenstergröße"), scaleTitle, juce::Justification::centredLeft, false);
         static const char* sl[3] = { "Tempo", "Reaktion", "Stärke" };
         for (size_t i = 0; i < sliderLabels.size() && i < 3; ++i) { g.setColour (theme::dim); g.setFont (theme::font (13.0f)); g.drawText (U (sl[i]), sliderLabels[i], juce::Justification::centredLeft, false); }
         g.setColour (theme::dim); g.setFont (theme::font (12.0f));
@@ -3780,7 +3830,8 @@ private:
     DesignList list; juce::Viewport view;
     juce::ColourSelector picker; juce::TextEditor nameEd, hexEd;
     juce::TextButton saveB, delB, expB, impB, baseDark, baseLight, analog, compl_, triad, swapB, contrastB, randomB, undoB, seedB;
-    std::vector<std::unique_ptr<juce::TextButton>> styleBtns, fpsBtns;
+    std::vector<std::unique_ptr<juce::TextButton>> styleBtns, fpsBtns, scaleBtns;
+    Rectangle<int> scaleTitle;
     juce::Slider speedS, reactS, amountS;
     std::vector<Rectangle<int>> sliderLabels;
     Rectangle<int> slotsArea, toolsTitle, pickerTitle, liveTitle, statusArea, previewArea, seedArea;
@@ -3796,6 +3847,31 @@ public:
     TopBar (TekkforgeEditor& editor, Ed& ed) : e (editor), d (ed), quality (d, G_QUALITY), master (d, G_MASTER, "Master")
     {
         addAndMakeVisible (quality); addAndMakeVisible (master);
+        const auto small = [this] (juce::TextButton& b, const String& t, const String& tip, std::function<void()> fn)
+        {
+            b.setButtonText (t); b.setTooltip (tip); b.onClick = std::move (fn);
+            b.setColour (juce::TextButton::buttonColourId, theme::well); b.setColour (juce::TextButton::textColourOffId, theme::ink); b.setColour (juce::ComboBox::outlineColourId, theme::line);
+            addAndMakeVisible (b);
+        };
+        small (undoB, U ("↶"), U ("Rückgängig (Strg+Z)"), [this] { d.p.undo(); });
+        small (redoB, U ("↷"), U ("Wiederholen (Strg+Y)"), [this] { d.p.redo(); });
+        small (abB, d.p.abActive == 0 ? "A" : "B", U ("A/B: zwischen zwei Ständen wechseln. Rechtsklick: kopieren, Lautstärke angleichen"), [this] { d.p.abSwitch(); });
+        abB.setColour (juce::TextButton::buttonColourId, d.acc); abB.setColour (juce::TextButton::textColourOffId, theme::well);
+        abB.onRight = [this] { abMenu(); };
+    }
+    struct RightButton : juce::TextButton
+    {
+        std::function<void()> onRight;
+        void mouseDown (const juce::MouseEvent& e) override { if (e.mods.isPopupMenu()) { if (onRight) onRight(); return; } juce::TextButton::mouseDown (e); }
+    };
+    juce::TextButton undoB, redoB; RightButton abB;
+    void abMenu()
+    {
+        juce::PopupMenu m;
+        m.addItem (1, U ("Aktuellen Stand nach ") + (d.p.abActive == 0 ? "B" : "A") + U (" kopieren"));
+        m.addItem (2, U ("Lautstärke angleichen"), true, d.p.abMatch);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&abB), [sp = SafePointer<TopBar> (this)] (int r)
+        { if (sp == nullptr) return; if (r == 1) sp->d.p.abCopy(); if (r == 2) { sp->d.p.abMatch = ! sp->d.p.abMatch; if (! sp->d.p.abMatch) sp->d.p.abTrim.store (1.0f); } });
     }
     Rectangle<int> modeArea() const { return { 136, 8, 300, 50 }; }
     Rectangle<int> pageArea() const { return { 444, 8, 390, 50 }; }
@@ -3803,12 +3879,19 @@ public:
     void resized() override
     {
         quality.setBounds (932, 16, 96, 30);
+        undoB.setBounds (1034, 16, 28, 30); redoB.setBounds (1064, 16, 28, 30); abB.setBounds (1096, 16, 30, 30);
         master.setBounds (getWidth() - 150, 0, 64, 66);
     }
     void paint (Graphics& g) override
     {
         g.setColour (theme::ink); g.setFont (theme::font (23.0f, true));
-        g.drawText ("Tekkforge", 14, 8, 122, 50, juce::Justification::centredLeft, false);
+        g.drawText ("Tekkforge", 14, 4, 122, 44, juce::Justification::centredLeft, false);
+        {
+            // Rechenzeit des Plugins am Block gemessen
+            const float cpu = d.p.cpuLoad.load() * 100.0f;
+            g.setColour (cpu > 60 ? theme::hot : theme::dim); g.setFont (theme::font (11.5f));
+            g.drawText ("CPU " + String (juce::roundToInt (cpu)) + " %", 16, 44, 110, 14, juce::Justification::centredLeft, false);
+        }
 
         auto ma = modeArea(); const int w = ma.getWidth() / NUM_MODES;
         for (int m = 0; m < NUM_MODES; ++m)
@@ -3875,7 +3958,11 @@ public:
         peakL = d.p.meterL.load(); peakR = d.p.meterR.load();
         const int n = d.p.lastNote.load();
         if (peakL != shownL || peakR != shownR || n != shownNote) { shownL = peakL; shownR = peakR; shownNote = n; repaint(); }
+        undoB.setEnabled (d.p.canUndo()); redoB.setEnabled (d.p.canRedo());
+        abB.setButtonText (d.p.abActive == 0 ? "A" : "B");
+        if (++cpuTick % 15 == 0) repaint (0, 40, 136, 24);
     }
+    int cpuTick = 0;
 private:
     TekkforgeEditor& e; Ed& d; Strip quality; Knob master;
     float peakL = 0, peakR = 0, shownL = -1, shownR = -1; int shownNote = -2;
@@ -3975,7 +4062,8 @@ TekkforgeEditor::TekkforgeEditor (TekkforgeProcessor& p) : AudioProcessorEditor 
     update->text = [] { return theme::well; };
     addChildComponent (*update);
     live = std::make_unique<LiveBg>();
-    setSize (1280, 960);
+    setSize (juce::roundToInt (1280.0f * theme::uiScale), juce::roundToInt (960.0f * theme::uiScale));
+    setWantsKeyboardFocus (true);
     rebuild();
     startTimerHz (30);
 }
@@ -4044,13 +4132,27 @@ void TekkforgeEditor::paint (Graphics& g)
     live->paint (g, getLocalBounds().toFloat());
 }
 
+bool TekkforgeEditor::keyPressed (const juce::KeyPress& k)
+{
+    if (k == juce::KeyPress ('z', juce::ModifierKeys::commandModifier, 0)) { proc.undo(); return true; }
+    if (k == juce::KeyPress ('y', juce::ModifierKeys::commandModifier, 0) || k == juce::KeyPress ('z', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0)) { proc.redo(); return true; }
+    return false;
+}
+void TekkforgeEditor::applyScale()
+{
+    setSize (juce::roundToInt (1280.0f * theme::uiScale), juce::roundToInt (960.0f * theme::uiScale));
+    resized();
+}
 void TekkforgeEditor::resized()
 {
-    auto b = getLocalBounds();
+    // Alles wird in 1280 x 960 angeordnet und dann als Ganzes skaliert
+    auto b = Rectangle<int> (0, 0, 1280, 960);
     if (top != nullptr) top->setBounds (b.removeFromTop (66));
     keys->setBounds (b.removeFromBottom (72).reduced (10, 0).withTrimmedBottom (8));
     if (update != nullptr) update->setBounds (932, 47, 96, 17);
     if (page != nullptr) page->setBounds (b.reduced (10, 4));
+    const auto t = juce::AffineTransform::scale (theme::uiScale);
+    for (auto* c : getChildren()) c->setTransform (t);
 }
 
 void TekkforgeEditor::filesDropped (const juce::StringArray& files, int x, int y)

@@ -84,6 +84,24 @@ int main()
     CHECK (p.fxChain (0) == std::vector<int> ({ c, b, dup }), "Reihenfolge ueberlebt Speichern und Laden");
     for (int i = 0; i < 9; ++i) p.addFx (1, FX_TAPE);
     CHECK ((int) p.fxChain (1).size() == SLOTS_PER_LAYER, "Ebene fasst 6 Effekte");
+    // 2b) Rueckgaengig und A/B
+    {
+        juce::MemoryBlock st0; p.getStateInformation (st0); p.setStateInformation (st0.getData(), (int) st0.getSize());
+        auto* drive = p.param (G_MASTER);
+        const float before = drive->getValue();
+        drive->setValueNotifyingHost (0.123f);
+        CHECK (p.undo() && std::fabs (drive->getValue() - before) < 1e-4f, "Rueckgaengig holt den alten Wert");
+        CHECK (p.redo() && std::fabs (drive->getValue() - 0.123f) < 1e-3f, "Wiederholen setzt ihn wieder");
+        p.abMatch = false;
+        p.abSwitch();                                   // nach B, B ist noch eine Kopie
+        drive->setValueNotifyingHost (0.9f);
+        p.abSwitch();                                   // zurueck nach A
+        CHECK (std::fabs (drive->getValue() - 0.123f) < 1e-3f, "A behaelt seinen Stand");
+        p.abSwitch();
+        CHECK (std::fabs (drive->getValue() - 0.9f) < 1e-3f, "B behaelt seinen Stand");
+        p.abSwitch();
+    }
+
     // 3) Bilder der Seiten fuer die Sichtpruefung
     if (auto* shotDir = std::getenv ("TK_SHOT"))
     {

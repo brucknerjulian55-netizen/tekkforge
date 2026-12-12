@@ -3,7 +3,7 @@
 #include <juce_dsp/juce_dsp.h>
 #include "dsp/Engine.h"
 
-class TekkforgeProcessor : public juce::AudioProcessor, private juce::AsyncUpdater
+class TekkforgeProcessor : public juce::AudioProcessor, private juce::AsyncUpdater, private juce::AudioProcessorParameter::Listener
 {
 public:
     TekkforgeProcessor();
@@ -82,6 +82,24 @@ public:
     tk::EnvShapes envShapes;
     tk::RollSettings roll;
     std::atomic<int> kickVersion { 0 };
+
+    // Rueckgaengig fuer alles: Zustand nach jeder Bedienung, ohne Samples (die bleiben)
+    void markChanged();                                    // nach Aenderungen ohne Regler (Kette, Kurven)
+    bool undo(), redo();
+    bool canUndo() const { return ! undoStack.empty(); }
+    bool canRedo() const { return ! redoStack.empty(); }
+    std::atomic<int> undoVersion { 0 };
+
+    // A/B-Vergleich
+    int abActive = 0;                                      // 0 = A, 1 = B
+    bool abMatch = true;                                   // Lautstaerke angleichen
+    void abSwitch();
+    void abCopy();                                         // aktuellen Stand in den anderen Platz
+    std::atomic<float> abTrim { 1.0f };
+
+    // Leistung
+    std::atomic<float> cpuLoad { 0 };                      // Anteil der verfuegbaren Zeit, 0..1
+    std::array<std::atomic<float>, tk::NUM_SLOTS> slotLoad;
     /** Setzt die Kurve so, dass sie genau wie die klassischen Regler klingt (Startpunkt beim Umschalten) */
     void shapeFromClassic (int mode, int layer, int which);
     /** Korrelation von Topkick und Bass unter 200 Hz in den ersten 60 ms: unter 0 loeschen sie sich teilweise aus */
@@ -105,6 +123,17 @@ public:
 
 private:
     void handleAsyncUpdate() override;
+    void parameterValueChanged (int, float) override {}
+    void parameterGestureChanged (int, bool starting) override { if (! starting) markChanged(); }
+    juce::MemoryBlock undoState();
+    void loadUndoState (const juce::MemoryBlock&);
+    std::vector<juce::MemoryBlock> undoStack, redoStack;
+    juce::MemoryBlock undoCurrent, abSlot[2];
+    float abRms[2] { 0, 0 };
+    float measureRms();
+    bool restoring = false;
+    struct UndoTrigger : juce::AsyncUpdater { std::function<void()> fn; void handleAsyncUpdate() override { if (fn) fn(); } } undoTrigger;
+    void takeUndo();
     juce::AudioProcessorValueTreeState::ParameterLayout makeLayout();
     void applyQuality (int q);
     void installSample (int slot, std::unique_ptr<tk::SampleData>);

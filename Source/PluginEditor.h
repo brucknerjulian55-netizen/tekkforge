@@ -23,6 +23,8 @@ public:
     void requestRebuild();
     void tickNow() { timerCallback(); }
     void selectTheme (int i);      // fuer Tests und Presets
+    bool keyPressed (const juce::KeyPress&) override;
+    void applyScale();
 
     bool isInterestedInFileDrag (const juce::StringArray&) override { return true; }
     void filesDropped (const juce::StringArray&, int, int) override;

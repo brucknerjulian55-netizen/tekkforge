@@ -1,6 +1,7 @@
 // Tekkforge - Klangerzeugung. Jede Stimme spielt drei Ebenen. LFOs und Envs laufen wie in Vital pro Stimme.
 #pragma once
 #include "FxSlot.h"
+#include <chrono>
 #include <array>
 #include <atomic>
 
@@ -461,7 +462,16 @@ public:
     const std::atomic<int>* fxOrder = nullptr;
     const FxCurves* fxCurves = nullptr;        // gezeichnete Kurven der Slots
     const EnvShapes* envShapes = nullptr;      // gezeichnete Huellkurven der Ebenen
-    const RollSettings* roll = nullptr;   // Reihenfolge der FX-Kette je Bereich, NUM_SLOTS Eintraege; nullptr = Slotnummer
+    const RollSettings* roll = nullptr;
+    std::array<double, NUM_SLOTS> slotSeconds {};   // Rechenzeit je Slot seit der letzten Abfrage   // Reihenfolge der FX-Kette je Bereich, NUM_SLOTS Eintraege; nullptr = Slotnummer
+    /** Slot rechnen und seine Zeit messen (nur wenn er etwas tut) */
+    void runSlot (int i, float* L, float* R, int c, const float* v)
+    {
+        if (v[S_TYPE] < 0.5f || v[S_ON] < 0.5f) { slots[(size_t) i].process (L, R, c, v); return; }
+        const auto t0 = std::chrono::steady_clock::now();
+        slots[(size_t) i].process (L, R, c, v);
+        slotSeconds[(size_t) i] += std::chrono::duration<double> (std::chrono::steady_clock::now() - t0).count();
+    }
     int slotAt (int pos) const
     {
         if (fxOrder == nullptr) return pos;
@@ -649,12 +659,12 @@ private:
             for (int s = 0; s < SLOTS_PER_LAYER; ++s)
             {
                 const int i = slotAt (layerSlot (l, s));
-                slots[(size_t) i].process (buf[l][0], buf[l][1], c, cur + slotParam (i, 0));
+                runSlot (i, buf[l][0], buf[l][1], c, cur + slotParam (i, 0));
             }
             eqs[(size_t) l + 1].process (buf[l][0], buf[l][1], c, cur + eqParam (l + 1, 0, 0));
             for (int i = 0; i < c; ++i) { L[i] += buf[l][0][i]; R[i] += buf[l][1][i]; }
         }
-        for (int s = 0; s < NUM_MASTER_SLOTS; ++s) { const int i = slotAt (s); slots[(size_t) i].process (L, R, c, cur + slotParam (i, 0)); }
+        for (int s = 0; s < NUM_MASTER_SLOTS; ++s) { const int i = slotAt (s); runSlot (i, L, R, c, cur + slotParam (i, 0)); }
         eqs[0].process (L, R, c, cur + eqParam (0, 0, 0));
 
         const float target = dbToGain (cur[G_MASTER]), step = (target - gainNow) / (float) c;

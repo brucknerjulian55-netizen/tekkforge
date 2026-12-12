@@ -78,6 +78,9 @@ TekkforgeProcessor::TekkforgeProcessor()
     for (int l = 0; l < NUM_LFOS; ++l) shapeLane (l, 3);
     resetFxOrder();
     for (int sl = 0; sl < NUM_SLOTS; ++sl) resetFxCurve (sl, FX_OFF);
+    for (auto& x : slotLoad) x.store (0);
+    for (auto* prm : getParameters()) prm->addListener (this);
+    undoTrigger.fn = [this] { takeUndo(); };
     engine.fxOrder = fxOrder.data();
     engine.fxCurves = &fxCurves;
     engine.envShapes = &envShapes; engine.roll = &roll;
@@ -195,6 +198,7 @@ std::vector<int> TekkforgeProcessor::fxChain (int scope) const
 }
 void TekkforgeProcessor::moveFx (int slot, int toIndex)
 {
+    markChanged();
     // Neue Reihenfolge: benutzte Slots in der gewuenschten Folge, danach die leeren
     const int sc = scopeOf (slot), first = scopeFirst (sc), count = scopeCount (sc);
     auto used = fxChain (sc);
@@ -264,6 +268,7 @@ int TekkforgeProcessor::duplicateFx (int slot)
 
 void TekkforgeProcessor::shapeFromClassic (int mode, int layer, int which)
 {
+    markChanged();
     const auto q = [&] (int p) { return rawValue (modeParam (mode, Y (layer, p))); };
     std::vector<std::array<float, 3>> pts;
     if (which == 0)
@@ -361,6 +366,7 @@ void TekkforgeProcessor::handleAsyncUpdate()
 void TekkforgeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     juce::ScopedNoDenormals noDenormals;
+    const auto t0 = juce::Time::getHighResolutionTicks();
     const int n = buffer.getNumSamples();
     // Sidechain-Eingang zuerst lesen, er liegt im selben Puffer wie der Ausgang
     float side = 0;
@@ -420,6 +426,7 @@ void TekkforgeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
     }
     render (n);
     if (quality > 0) os[quality]->processSamplesDown (outBlock);
+    if (const float tr = abTrim.load (std::memory_order_relaxed); tr != 1.0f) output.applyGain (tr);
 
     auto* oL = output.getReadPointer (0); auto* oR = output.getReadPointer (1);
     float pkL = 0, pkR = 0; int w = scopeWrite.load (std::memory_order_relaxed);
@@ -432,6 +439,83 @@ void TekkforgeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
     scopeWrite.store (w, std::memory_order_release);
     meterL.store (std::max (pkL, meterL.load (std::memory_order_relaxed) * 0.9f), std::memory_order_relaxed);
     meterR.store (std::max (pkR, meterR.load (std::memory_order_relaxed) * 0.9f), std::memory_order_relaxed);
+
+    // Rechenzeit: Anteil an der Zeit, die der Block dauern darf, geglaettet
+    const double avail = (double) n / baseRate, used = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0);
+    cpuLoad.store (cpuLoad.load (std::memory_order_relaxed) * 0.9f + 0.1f * (float) (used / avail), std::memory_order_relaxed);
+    for (int i = 0; i < NUM_SLOTS; ++i)
+    {
+        const float l = (float) (engine.slotSeconds[(size_t) i] / avail); engine.slotSeconds[(size_t) i] = 0;
+        slotLoad[(size_t) i].store (slotLoad[(size_t) i].load (std::memory_order_relaxed) * 0.9f + 0.1f * l, std::memory_order_relaxed);
+    }
+}
+
+// ---------------- Rueckgaengig und A/B ----------------------------------------
+juce::MemoryBlock TekkforgeProcessor::undoState()
+{
+    auto x = stateToXml();
+    if (auto* smp = x->getChildByName ("SAMPLES")) x->removeChildElement (smp, true);   // Samples sind gross und aendern sich nicht beim Drehen
+    juce::MemoryBlock mb; copyXmlToBinary (*x, mb); return mb;
+}
+void TekkforgeProcessor::loadUndoState (const juce::MemoryBlock& mb)
+{
+    restoring = true;
+    if (auto xml = getXmlFromBinary (mb.getData(), (int) mb.getSize())) stateFromXml (*xml);
+    restoring = false;
+}
+void TekkforgeProcessor::markChanged() { if (! restoring) undoTrigger.triggerAsyncUpdate(); }
+void TekkforgeProcessor::takeUndo()
+{
+    if (restoring) return;
+    auto now = undoState();
+    if (undoCurrent.getSize() == 0) { undoCurrent = now; return; }
+    if (now == undoCurrent) return;
+    undoStack.push_back (undoCurrent);
+    if (undoStack.size() > 80) undoStack.erase (undoStack.begin());
+    redoStack.clear();
+    undoCurrent = now; ++undoVersion;
+}
+bool TekkforgeProcessor::undo()
+{
+    takeUndo();
+    if (undoStack.empty()) return false;
+    redoStack.push_back (undoCurrent);
+    undoCurrent = undoStack.back(); undoStack.pop_back();
+    loadUndoState (undoCurrent); ++undoVersion;
+    return true;
+}
+bool TekkforgeProcessor::redo()
+{
+    if (redoStack.empty()) return false;
+    undoStack.push_back (undoCurrent);
+    undoCurrent = redoStack.back(); redoStack.pop_back();
+    loadUndoState (undoCurrent); ++undoVersion;
+    return true;
+}
+float TekkforgeProcessor::measureRms()
+{
+    juce::String msg;
+    const auto s = renderSound (lastNote.load() >= 0 ? lastNote.load() : 33, msg);
+    if (s == nullptr || s->l.empty()) return 0;
+    double e = 0; const size_t n = juce::jmin (s->l.size(), (size_t) (s->rate * 0.5f));
+    for (size_t i = 0; i < n; ++i) e += 0.5 * ((double) s->l[i] * s->l[i] + (double) s->r[i] * s->r[i]);
+    return (float) std::sqrt (e / (double) juce::jmax ((size_t) 1, n));
+}
+void TekkforgeProcessor::abSwitch()
+{
+    takeUndo();
+    abSlot[abActive] = undoState(); abRms[abActive] = measureRms();
+    const int other = 1 - abActive;
+    if (abSlot[other].getSize() == 0) { abSlot[other] = abSlot[abActive]; abRms[other] = abRms[abActive]; }
+    abActive = other;
+    loadUndoState (abSlot[other]);
+    // Angleichen: der leisere Stand wird auf den Pegel des anderen gehoben, damit lauter nicht automatisch besser klingt
+    abTrim.store (abMatch && abRms[other] > 1e-5f && abRms[1 - other] > 1e-5f ? juce::jlimit (0.25f, 4.0f, abRms[1 - other] / abRms[other]) : 1.0f);
+    takeUndo(); ++undoVersion;
+}
+void TekkforgeProcessor::abCopy()
+{
+    abSlot[1 - abActive] = undoState(); abRms[1 - abActive] = measureRms(); abTrim.store (1.0f); ++undoVersion;
 }
 
 std::unique_ptr<juce::XmlElement> TekkforgeProcessor::stateToXml()
@@ -659,7 +743,7 @@ void TekkforgeProcessor::stateFromXml (const juce::XmlElement& xml)
         }
         state.removeChild (c, nullptr);
     }
-    for (int m = 0; m < NUM_MODES * NUM_LAYERS; ++m) if (liveSamples[(size_t) m] != nullptr) installSample (m, nullptr);
+    if (! restoring) for (int m = 0; m < NUM_MODES * NUM_LAYERS; ++m) if (liveSamples[(size_t) m] != nullptr) installSample (m, nullptr);
     if (auto smp = state.getChildWithName ("SAMPLES"); smp.isValid())
     {
         for (auto e : smp)
@@ -690,6 +774,7 @@ void TekkforgeProcessor::getStateInformation (juce::MemoryBlock& dest)
 void TekkforgeProcessor::setStateInformation (const void* data, int size)
 {
     if (auto xml = getXmlFromBinary (data, size)) stateFromXml (*xml);
+    undoStack.clear(); redoStack.clear(); undoCurrent = {}; takeUndo();
 }
 
 juce::File TekkforgeProcessor::presetFolder() const
@@ -733,7 +818,8 @@ bool TekkforgeProcessor::loadPresetFile (const juce::File& file)
 std::unique_ptr<SampleData> TekkforgeProcessor::renderSound (int note, juce::String& message)
 {
     float v[NUM_PARAMS]; snapshot (v);
-    const int mode = (int) v[G_MODE], q = (int) v[G_QUALITY], factor = 1 << q;
+    // Rendern immer mit 4x Oversampling: sauberer Export, live bleibt deine Einstellung
+    const int mode = (int) v[G_MODE], q = 2, factor = 1 << q;
     const float* m = v + modeParam (mode, 0);
     const double rate = baseRate;
     constexpr int block = 512;
