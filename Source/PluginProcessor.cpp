@@ -79,6 +79,10 @@ TekkforgeProcessor::TekkforgeProcessor()
     resetFxOrder();
     for (int sl = 0; sl < NUM_SLOTS; ++sl) resetFxCurve (sl, FX_OFF);
     for (auto& x : slotLoad) x.store (0);
+    for (auto& x : slotOut) x.store (0);
+    for (auto& x : slotGain) x.store (0);
+    for (auto& c : ccMap) c.store (-1);
+    loadCcMap();
     for (auto* prm : getParameters()) prm->addListener (this);
     undoTrigger.fn = [this] { takeUndo(); };
     engine.fxOrder = fxOrder.data();
@@ -419,6 +423,18 @@ void TekkforgeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
     for (const auto m : midi)
     {
         const auto msg = m.getMessage();
+        if (msg.isController())
+        {
+            const int cc = msg.getControllerNumber();
+            if (const int t = learnTarget.exchange (-1); t >= 0)
+            {
+                for (auto& c : ccMap) if (c.load() == t) c.store (-1);
+                ccMap[(size_t) cc].store (t); ++ccVersion;            // gespeichert wird im Fenster, nicht im Audio-Thread
+            }
+            else if (const int t2 = ccMap[(size_t) cc].load(); t2 >= 0 && t2 < NUM_PARAMS)
+                param (t2)->setValueNotifyingHost ((float) msg.getControllerValue() / 127.0f);
+            continue;
+        }
         render (juce::jlimit (0, n, m.samplePosition));
         if (msg.isNoteOn()) { engine.noteOn (msg.getNoteNumber(), msg.getFloatVelocity(), values); lastNote.store (msg.getNoteNumber()); }
         else if (msg.isNoteOff()) engine.noteOff (msg.getNoteNumber(), values);
@@ -427,6 +443,16 @@ void TekkforgeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
     render (n);
     if (quality > 0) os[quality]->processSamplesDown (outBlock);
     if (const float tr = abTrim.load (std::memory_order_relaxed); tr != 1.0f) output.applyGain (tr);
+    if (auto pv = std::atomic_load (&pvData); pv != nullptr)
+    {
+        // Preset-Vorschau dazumischen
+        int pos = pvPos.load (std::memory_order_relaxed);
+        const int len = (int) pv->l.size();
+        auto* wL = output.getWritePointer (0); auto* wR = output.getWritePointer (1);
+        for (int i = 0; i < n && pos < len; ++i, ++pos) { wL[i] += pv->l[(size_t) pos]; wR[i] += pv->r.empty() ? pv->l[(size_t) pos] : pv->r[(size_t) pos]; }
+        pvPos.store (pos, std::memory_order_relaxed);
+        if (pos >= len) std::atomic_store (&pvData, std::shared_ptr<const SampleData>());
+    }
 
     auto* oL = output.getReadPointer (0); auto* oR = output.getReadPointer (1);
     float pkL = 0, pkR = 0; int w = scopeWrite.load (std::memory_order_relaxed);
@@ -446,8 +472,123 @@ void TekkforgeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
     for (int i = 0; i < NUM_SLOTS; ++i)
     {
         const float l = (float) (engine.slotSeconds[(size_t) i] / avail); engine.slotSeconds[(size_t) i] = 0;
+        slotOut[(size_t) i].store (engine.slotPeakOut[(size_t) i], std::memory_order_relaxed);
+        if (engine.slotPeakIn[(size_t) i] > 1e-4f) slotGain[(size_t) i].store (20.0f * std::log10 ((engine.slotPeakOut[(size_t) i] + 1e-6f) / engine.slotPeakIn[(size_t) i]), std::memory_order_relaxed);
+        engine.slotPeakIn[(size_t) i] *= 0.8f; engine.slotPeakOut[(size_t) i] *= 0.8f;
         slotLoad[(size_t) i].store (slotLoad[(size_t) i].load (std::memory_order_relaxed) * 0.9f + 0.1f * l, std::memory_order_relaxed);
     }
+}
+
+// ---------------- MIDI-Learn -------------------------------------------------
+static juce::File ccFile() { return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("Tekkforge").getChildFile ("midi.txt"); }
+void TekkforgeProcessor::saveCcMap()
+{
+    juce::StringArray lines;
+    const auto& t = params();
+    for (int c = 0; c < 128; ++c) if (const int p = ccMap[(size_t) c].load(); p >= 0) lines.add (juce::String (c) + "=" + juce::String (t[(size_t) p].id));
+    ccFile().getParentDirectory().createDirectory();
+    ccFile().replaceWithText (lines.joinIntoString ("\n"));
+}
+void TekkforgeProcessor::loadCcMap()
+{
+    const auto& t = params();
+    for (auto& l : juce::StringArray::fromLines (ccFile().loadFileAsString()))
+    {
+        const int c = l.upToFirstOccurrenceOf ("=", false, false).getIntValue(); const auto id = l.fromFirstOccurrenceOf ("=", false, false).trim();
+        if (c < 0 || c > 127 || id.isEmpty()) continue;
+        for (int p = 0; p < NUM_PARAMS; ++p) if (id == juce::String (t[(size_t) p].id)) { ccMap[(size_t) c].store (p); break; }   // ueber den Namen, damit es Versionen ueberlebt
+    }
+}
+
+// ---------------- FX-Ketten als Datei -----------------------------------------
+juce::File TekkforgeProcessor::chainFolder() const
+{
+    auto f = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("Tekkforge").getChildFile ("Ketten");
+    f.createDirectory(); return f;
+}
+bool TekkforgeProcessor::saveChain (int scope, const juce::File& file)
+{
+    juce::XmlElement x ("TKCHAIN"); x.setAttribute ("format", 1);
+    for (int slot : fxChain (scope))
+    {
+        auto* e = x.createNewChildElement ("FX");
+        e->setAttribute ("type", fxNames()[(size_t) (int) rawValue (slotParam (slot, S_TYPE))].c_str());
+        for (int k = 0; k < S_COUNT; ++k) if (k != S_TYPE) e->setAttribute ("v" + juce::String (k), param (slotParam (slot, k))->getValue());
+        juce::StringArray c; for (int i = 0; i < FX_CURVE_POINTS; ++i) c.add (juce::String (fxCurves[(size_t) slot][(size_t) i].load(), 4));
+        e->setAttribute ("curve", c.joinIntoString (","));
+    }
+    return x.writeTo (file);
+}
+bool TekkforgeProcessor::loadChain (int scope, const juce::File& file)
+{
+    auto x = juce::XmlDocument::parse (file);
+    if (x == nullptr || ! x->hasTagName ("TKCHAIN")) return false;
+    for (int s : fxChain (scope)) removeFx (s);
+    for (auto* e : x->getChildIterator())
+    {
+        int type = -1; const auto name = e->getStringAttribute ("type");
+        for (int t = 1; t < FX_TYPES; ++t) if (name == fxNames()[(size_t) t].c_str()) type = t;   // Effekt ueber den Namen, nicht die Nummer
+        if (type < 0) continue;
+        const int s = addFx (scope, type);
+        if (s < 0) break;
+        for (int k = 0; k < S_COUNT; ++k)
+            if (k != S_TYPE && e->hasAttribute ("v" + juce::String (k)))
+            { auto* p = param (slotParam (s, k)); p->beginChangeGesture(); p->setValueNotifyingHost ((float) e->getDoubleAttribute ("v" + juce::String (k))); p->endChangeGesture(); }
+        auto c = juce::StringArray::fromTokens (e->getStringAttribute ("curve"), ",", "");
+        if (c.size() == FX_CURVE_POINTS) for (int i = 0; i < FX_CURVE_POINTS; ++i) fxCurves[(size_t) s][(size_t) i].store (c[i].getFloatValue());
+    }
+    ++fxVersion; markChanged();
+    return true;
+}
+
+// ---------------- Zufall mit Sperren ------------------------------------------
+void TekkforgeProcessor::randomize (int lock)
+{
+    juce::Random r;
+    const int mode = (int) rawValue (G_MODE);
+    const bool kick = mode == 2;
+    struct G { int group, p; float lo, hi; };
+    static const G table[] = {
+        { RG_SOURCE, LY_WAVE, 0, 1 }, { RG_SOURCE, LY_TABLE, 0, 1 }, { RG_SOURCE, LY_WARP, 0, 1 }, { RG_SOURCE, LY_WARPAMT, 0, 0.6f },
+        { RG_SOURCE, LY_UNI, 0, 0.5f }, { RG_SOURCE, LY_DETUNE, 0, 0.5f }, { RG_SOURCE, LY_WIDTH, 0.2f, 0.9f },
+        { RG_SOURCE, LY_H2, 0, 0.5f }, { RG_SOURCE, LY_H3, 0, 0.4f }, { RG_SOURCE, LY_H5, 0, 0.3f }, { RG_SOURCE, LY_SUB, 0, 0.5f },
+        { RG_ENV, LY_LEN, 0.2f, 0.7f }, { RG_ENV, LY_ATT, 0, 0.12f }, { RG_ENV, LY_CURVE, 0.2f, 0.8f }, { RG_ENV, LY_REL, 0, 0.4f },
+        { RG_PITCH, LY_PAMT, 0.3f, 0.9f }, { RG_PITCH, LY_PTIME, 0.1f, 0.5f }, { RG_PITCH, LY_PCURVE, 0.3f, 0.9f },
+        { RG_FILTER, LY_FTYPE, 0, 1 }, { RG_FILTER, LY_CUT, 0.45f, 1 }, { RG_FILTER, LY_RES, 0, 0.6f }, { RG_FILTER, LY_FAMT, 0.3f, 0.8f }, { RG_FILTER, LY_FDEC, 0.1f, 0.6f },
+        { RG_DRIVE, LY_DRV, 0, 0.6f }, { RG_DRIVE, LY_DRVTYPE, 0, 1 }, { RG_DRIVE, LY_DRVTONE, 0.3f, 1 }, { RG_DRIVE, LY_DRV2, 0, 0.4f }, { RG_DRIVE, LY_DRV2TYPE, 0, 1 } };
+    for (int l = 0; l < NUM_LAYERS; ++l)
+    {
+        if (lock & (1 << (RG_LAYER0 + l))) continue;
+        for (const auto& g : table)
+        {
+            if (lock & (1 << g.group)) continue;
+            if (g.group == RG_PITCH && ! kick) continue;          // Melo und Stab bleiben auf ihrer Tonhoehe
+            auto* p = param (modeParam (mode, Y (l, g.p)));
+            p->beginChangeGesture(); p->setValueNotifyingHost (g.lo + r.nextFloat() * (g.hi - g.lo)); p->endChangeGesture();
+        }
+    }
+    if (! (lock & (1 << RG_FX)))
+    {
+        // Master-Kette: zwei bis vier passende Effekte mit leicht verschobenen Startwerten
+        static const int pool[] = { FX_FORGE, FX_DIST, FX_CLIP, FX_OTT, FX_COMP, FX_EQ, FX_TRANSIENT, FX_TAPE, FX_REVERB, FX_DESTRUCTOR, FX_SHAPER };
+        for (int s : fxChain (0)) removeFx (s);
+        const int n = 2 + r.nextInt (3);
+        for (int i = 0; i < n; ++i)
+        {
+            const int t = pool[r.nextInt ((int) (sizeof pool / sizeof pool[0]))];
+            const int s = addFx (0, t);
+            if (s < 0) break;
+            const FxP* info = fxInfo (t);
+            for (int k = 0; k < 6; ++k)
+                if (info[k].label[0] != 0 && info[k].items == nullptr)
+                {
+                    auto* p = param (slotParam (s, S_P1 + k));
+                    p->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, p->getValue() + (r.nextFloat() - 0.5f) * 0.4f));
+                }
+            if (t == FX_REVERB) param (slotParam (s, S_MIX))->setValueNotifyingHost (0.12f);   // Hall nur als Hauch
+        }
+    }
+    auditionNow.store (true); markChanged();
 }
 
 // ---------------- Rueckgaengig und A/B ----------------------------------------

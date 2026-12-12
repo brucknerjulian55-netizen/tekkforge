@@ -34,7 +34,8 @@ public:
     void chooseImport();
     void askRenderSound();
     juce::String status;     // Hinweistext auf den Seiten Sample und Presets
-    int specMode = 0, sampleView = 0, guideView = 0, recipe = 0, sampleOsc = 0, fxScope = 0, envTab = 0, lfoTab = 0, layerTab = 1, eqScope = 0, eqBand = 0, eqRange = 0, fxBand = 0, kickLayer = 0, designSlot = 11;
+    int specMode = 0, sampleView = 0, guideView = 0, recipe = 0, sampleOsc = 0, fxScope = 0, envTab = 0, lfoTab = 0, layerTab = 1, eqScope = 0, eqBand = 0, eqRange = 0, fxBand = 0, kickLayer = 0, designSlot = 11, presetFilter = 0, randLock = 0;
+    juce::String presetSearch; juce::StringArray presetTags;
     float phaseResult = -2.0f;      // letzter Phasen-Check, -2 = noch keiner
     struct KickStats { float punch = 0, sub = 0, click = 0, length = 0; };
     KickStats kickStats();
@@ -56,6 +57,6 @@ private:
     bool auditionDue = false; juce::uint32 auditionAt = 0;
     std::unique_ptr<Preview> preview;
     std::unique_ptr<struct LiveBg> live;
-    int pageIndex = 0, lastFx = -1, lastMode = -1, lastSample = -1, lastTheme = -1;
+    int pageIndex = 0, lastFx = -1, lastCc = -1, lastMode = -1, lastSample = -1, lastTheme = -1;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TekkforgeEditor)
 };

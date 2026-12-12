@@ -463,14 +463,18 @@ public:
     const FxCurves* fxCurves = nullptr;        // gezeichnete Kurven der Slots
     const EnvShapes* envShapes = nullptr;      // gezeichnete Huellkurven der Ebenen
     const RollSettings* roll = nullptr;
-    std::array<double, NUM_SLOTS> slotSeconds {};   // Rechenzeit je Slot seit der letzten Abfrage   // Reihenfolge der FX-Kette je Bereich, NUM_SLOTS Eintraege; nullptr = Slotnummer
+    std::array<double, NUM_SLOTS> slotSeconds {};
+    std::array<float, NUM_SLOTS> slotPeakIn {}, slotPeakOut {};   // Rechenzeit je Slot seit der letzten Abfrage   // Reihenfolge der FX-Kette je Bereich, NUM_SLOTS Eintraege; nullptr = Slotnummer
     /** Slot rechnen und seine Zeit messen (nur wenn er etwas tut) */
     void runSlot (int i, float* L, float* R, int c, const float* v)
     {
         if (v[S_TYPE] < 0.5f || v[S_ON] < 0.5f) { slots[(size_t) i].process (L, R, c, v); return; }
+        float pin = 0; for (int k = 0; k < c; ++k) pin = std::max (pin, std::max (std::fabs (L[k]), std::fabs (R[k])));
         const auto t0 = std::chrono::steady_clock::now();
         slots[(size_t) i].process (L, R, c, v);
         slotSeconds[(size_t) i] += std::chrono::duration<double> (std::chrono::steady_clock::now() - t0).count();
+        float pout = 0; for (int k = 0; k < c; ++k) pout = std::max (pout, std::max (std::fabs (L[k]), std::fabs (R[k])));
+        slotPeakIn[(size_t) i] = std::max (slotPeakIn[(size_t) i], pin); slotPeakOut[(size_t) i] = std::max (slotPeakOut[(size_t) i], pout);
     }
     int slotAt (int pos) const
     {

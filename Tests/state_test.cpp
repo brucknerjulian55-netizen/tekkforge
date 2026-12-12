@@ -102,6 +102,32 @@ int main()
         p.abSwitch();
     }
 
+    // 2c) MIDI-Learn, Ketten als Datei, Zufall
+    {
+        p.learnTarget.store (G_MASTER);
+        juce::AudioBuffer<float> buf (2, 256); juce::MidiBuffer mid;
+        mid.addEvent (juce::MidiMessage::controllerEvent (1, 16, 64), 0);
+        p.processBlock (buf, mid);
+        CHECK (p.ccMap[16].load() == G_MASTER, "MIDI-Learn merkt sich CC 16");
+        mid.clear(); mid.addEvent (juce::MidiMessage::controllerEvent (1, 16, 127), 0); p.processBlock (buf, mid);
+        CHECK (std::fabs (p.param (G_MASTER)->getValue() - 1.0f) < 1e-3f, "CC 16 dreht den Regler");
+        p.clearCc (G_MASTER);
+        p.resetToDefaults();
+        const int a1 = p.addFx (0, FX_FORGE), a2 = p.addFx (0, FX_DELAY);
+        p.param (slotParam (a2, S_P1))->setValueNotifyingHost (0.77f);
+        auto f = juce::File::createTempFile ("tkchain");
+        CHECK (p.saveChain (0, f), "Kette gespeichert");
+        p.resetToDefaults();
+        CHECK (p.loadChain (1, f) && p.fxChain (1).size() == 2, "Kette auf Ebene 1 geladen");
+        CHECK ((int) p.rawValue (slotParam (p.fxChain (1)[0], S_TYPE)) == FX_FORGE && std::fabs (p.rawValue (slotParam (p.fxChain (1)[1], S_P1)) - 0.77f) < 1e-3f, "Reihenfolge und Werte stimmen");
+        (void) a1;
+        p.randomize (0);
+        CHECK (! p.fxChain (0).empty(), "Zufall baut eine Master-Kette");
+        const float keep = p.param (modeParam (KICK, Y (1, LY_CUT)))->getValue();
+        p.randomize (1 << TekkforgeProcessor::RG_LAYER1);
+        CHECK (std::fabs (p.param (modeParam (KICK, Y (1, LY_CUT)))->getValue() - keep) < 1e-6f, "gesperrte Ebene bleibt");
+    }
+
     // 3) Bilder der Seiten fuer die Sichtpruefung
     if (auto* shotDir = std::getenv ("TK_SHOT"))
     {
@@ -134,6 +160,8 @@ int main()
         te->phaseResult = p.phaseCheck (KICK, 0, 1);
         std::printf ("Phasen-Check Standard-Kick: %.2f\n", te->phaseResult);
         te->kickLayer = 0; shot ("kick_page", 7);
+        p.savePresetFile (p.presetFolder().getChildFile ("Test Hardtekk.tkf"));
+        shot ("presets_neu", 5);
         for (const auto& [nm, th, pg] : std::vector<std::tuple<const char*, int, int>> { { "live_darkmatter", 8, 0 }, { "live_nordlicht", 9, 3 }, { "live_neon", 12, 7 }, { "designer", 10, 8 }, { "presets", 8, 5 } })
         {
             te->selectTheme (th);

@@ -97,6 +97,31 @@ public:
     void abCopy();                                         // aktuellen Stand in den anderen Platz
     std::atomic<float> abTrim { 1.0f };
 
+    // MIDI-Learn: Regler am Controller (CC) steuert einen Parameter, gilt in allen Projekten
+    std::array<std::atomic<int>, 128> ccMap;               // Parameter je CC, -1 = frei
+    std::atomic<int> learnTarget { -1 };                   // wartet auf den naechsten CC
+    std::atomic<int> ccVersion { 0 };
+    int ccFor (int param) const { for (int c = 0; c < 128; ++c) if (ccMap[(size_t) c].load() == param) return c; return -1; }
+    void clearCc (int param) { for (auto& c : ccMap) if (c.load() == param) c.store (-1); saveCcMap(); ++ccVersion; }
+    void saveCcMap();
+    void loadCcMap();
+
+    // Vorschau aus dem Preset-Browser: fertig gerenderter Klang, der einmal abgespielt wird
+    void playPreview (std::shared_ptr<const tk::SampleData> s) { std::atomic_store (&pvData, std::move (s)); pvPos.store (0); }
+    std::shared_ptr<const tk::SampleData> pvData; std::atomic<int> pvPos { 0 };
+
+    // FX-Ketten als Datei
+    bool saveChain (int scope, const juce::File&);
+    bool loadChain (int scope, const juce::File&);
+    juce::File chainFolder() const;
+
+    // Zufall mit Sperren: Bit je Gruppe gesetzt = gesperrt
+    enum RandGroup { RG_SOURCE = 0, RG_ENV, RG_PITCH, RG_FILTER, RG_DRIVE, RG_FX, RG_LAYER0, RG_LAYER1, RG_LAYER2, RG_COUNT };
+    void randomize (int lockMask);
+
+    // Pegel je Effekt: was am Ausgang anliegt und wie viel lauter oder leiser er macht
+    std::array<std::atomic<float>, tk::NUM_SLOTS> slotOut, slotGain;
+
     // Leistung
     std::atomic<float> cpuLoad { 0 };                      // Anteil der verfuegbaren Zeit, 0..1
     std::array<std::atomic<float>, tk::NUM_SLOTS> slotLoad;

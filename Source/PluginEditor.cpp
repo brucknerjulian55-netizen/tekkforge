@@ -202,6 +202,14 @@ private:
     Ed& d; int slot; float start = 0; std::function<void (const String&)> report;
 };
 
+/** Regler-Slider, der Rechtsklick nicht als Drehen nimmt, sondern ein Menue oeffnet */
+struct KSlider : juce::Slider
+{
+    std::function<void()> onRight;
+    void mouseDown (const juce::MouseEvent& e) override { if (e.mods.isPopupMenu()) { if (onRight) onRight(); return; } juce::Slider::mouseDown (e); }
+    void mouseDrag (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) juce::Slider::mouseDrag (e); }
+    void mouseUp (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) juce::Slider::mouseUp (e); }
+};
 class Knob : public Ticking, public juce::DragAndDropTarget
 {
 public:
@@ -216,6 +224,25 @@ public:
         auto* p = d.p.param (idx);
         att = std::make_unique<juce::SliderParameterAttachment> (*p, s, nullptr);
         s.setDoubleClickReturnValue (true, p->convertFrom0to1 (p->getDefaultValue()));
+        s.onRight = [this] { menu(); };
+    }
+    void menu()
+    {
+        juce::PopupMenu m;
+        const int cc = d.p.ccFor (idx);
+        m.addItem (1, d.p.learnTarget.load() == idx ? U ("MIDI-Learn abbrechen") : U ("MIDI-Learn: Regler am Controller bewegen"));
+        if (cc >= 0) m.addItem (2, U ("MIDI-Zuweisung löschen (CC ") + String (cc) + ")");
+        m.addSeparator();
+        m.addItem (3, U ("Auf Standard zurücksetzen"));
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this), [sp = SafePointer<Knob> (this)] (int r)
+        {
+            if (sp == nullptr) return;
+            auto& p = sp->d.p;
+            if (r == 1) p.learnTarget.store (p.learnTarget.load() == sp->idx ? -1 : sp->idx);
+            if (r == 2) p.clearCc (sp->idx);
+            if (r == 3) { auto* q = p.param (sp->idx); q->beginChangeGesture(); q->setValueNotifyingHost (q->getDefaultValue()); q->endChangeGesture(); }
+            sp->repaint();
+        });
     }
     void resized() override
     {
@@ -234,9 +261,12 @@ public:
         g.drawFittedText (name, b.removeFromTop (14), juce::Justification::centred, 1, 0.7f);
         g.setColour (override_.isNotEmpty() ? d.acc : theme::ink); g.setFont (theme::font (12.0f));
         g.drawFittedText (override_.isNotEmpty() ? override_ : shown, b, juce::Justification::centred, 1, 0.7f);
+        if (ccShown >= 0) { g.setColour (d.acc); g.setFont (theme::font (10.0f, true)); g.drawText ("CC" + String (ccShown), 0, 0, 34, 12, juce::Justification::centredLeft, false); }
     }
     void tick() override
     {
+        if (const int v = d.p.ccVersion.load(); v != ccSeen) { ccSeen = v; ccShown = d.p.ccFor (idx); repaint(); }
+        if (const bool l = d.p.learnTarget.load() == idx; l != learning) { learning = l; repaint(); }
         auto* p = d.p.param (idx);
         const String raw = p->getCurrentValueAsText(), tail = raw.fromFirstOccurrenceOf (name + " ", false, false);
         const String v = tail.isNotEmpty() ? tail : raw;
@@ -274,10 +304,11 @@ public:
     }
     void paintOverChildren (Graphics& g) override
     {
-        if (dropHover) { g.setColour (d.acc); g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (1.0f), 6.0f, 2.0f); }
+        if (dropHover || learning) { g.setColour (learning ? theme::hot : d.acc); g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (1.0f), 6.0f, 2.0f); }
     }
-    juce::Slider s;
+    KSlider s;
 private:
+    int ccSeen = -1, ccShown = -1; bool learning = false;
     Ed& d; int idx; String name, shown, override_; float lastMod = -2.0f, lastRange = -2.0f; bool dropHover = false;
     std::unique_ptr<juce::SliderParameterAttachment> att;
     std::vector<int> slots; std::vector<std::unique_ptr<ModDot>> dots;
@@ -2115,8 +2146,9 @@ public:
     void tick() override
     {
         float sum = 0; for (int k : { S_ON, S_TYPE, S_MIX }) sum = sum * 7 + d.p.rawValue (slotParam (slot, k));
-        if (sum != last) { last = sum; repaint(); }
+        if (sum != last || ++frames % 8 == 0) { last = sum; repaint(); }
     }
+    int frames = 0;
     const int slot, pos;
 private:
     Ed& d; FxPage& page; float last = -1; bool dragging = false;
@@ -2152,6 +2184,33 @@ public:
         styleBtn (addBtn, true);
         addBtn.onClick = [this] { showFxMenu (addBtn, -1, [this] (int t) { const int s = d.p.addFx (scope, t); if (s >= 0) d.e.selectedSlot = s; d.e.requestRebuild(); }); };
         addAndMakeVisible (addBtn);
+        for (auto* b : { &chainSave, &chainLoad }) { styleBtn (*b, false); addAndMakeVisible (*b); }
+        chainSave.setButtonText (U ("Kette speichern")); chainLoad.setButtonText (U ("Kette laden"));
+        chainSave.setEnabled (! chain.empty());
+        chainSave.onClick = [this]
+        {
+            chooser = std::make_unique<juce::FileChooser> (U ("Kette speichern"), d.p.chainFolder().getChildFile ("Meine Kette.tkchain"), "*.tkchain");
+            chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting, [this] (const juce::FileChooser& c)
+            { if (c.getResult() != juce::File()) d.p.saveChain (scope, c.getResult().withFileExtension ("tkchain")); });
+        };
+        chainLoad.onClick = [this]
+        {
+            // gespeicherte Ketten direkt im Menue, dazu Datei waehlen
+            juce::PopupMenu m; auto list = d.p.chainFolder().findChildFiles (juce::File::findFiles, false, "*.tkchain"); list.sort();
+            for (int i = 0; i < list.size(); ++i) m.addItem (i + 1, list[i].getFileNameWithoutExtension());
+            if (list.isEmpty()) m.addItem (-1, U ("Noch keine Ketten gespeichert"), false);
+            m.addSeparator(); m.addItem (1000, U ("Datei wählen ..."));
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&chainLoad), [this, list] (int r)
+            {
+                if (r > 0 && r <= list.size()) { d.p.loadChain (scope, list[r - 1]); d.e.selectedSlot = -1; d.e.requestRebuild(); }
+                if (r == 1000)
+                {
+                    chooser = std::make_unique<juce::FileChooser> (U ("Kette laden"), d.p.chainFolder(), "*.tkchain");
+                    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [this] (const juce::FileChooser& c)
+                    { if (c.getResult().existsAsFile()) { d.p.loadChain (scope, c.getResult()); d.e.selectedSlot = -1; d.e.requestRebuild(); } });
+                }
+            });
+        };
 
         const int s = d.e.selectedSlot;
         if (s >= 0)
@@ -2294,7 +2353,8 @@ public:
         left.removeFromTop (10);
         listTop = left.getY();
         for (auto& r : rows) r->setBounds (left.removeFromTop (50).withTrimmedBottom (5));
-        addBtn.setBounds (left.removeFromTop (40));
+        addBtn.setBounds (left.removeFromTop (40)); left.removeFromTop (6);
+        auto cr = left.removeFromTop (30); chainSave.setBounds (cr.removeFromLeft (cr.getWidth() / 2).withTrimmedRight (3)); chainLoad.setBounds (cr.withTrimmedLeft (3));
         hintArea = left.removeFromBottom (60);
 
         right = b;
@@ -2393,7 +2453,8 @@ private:
     Rectangle<int> hintArea, right;
     std::vector<std::unique_ptr<FxChainRow>> rows;
     std::vector<std::unique_ptr<juce::TextButton>> scopeTabs;
-    juce::TextButton addBtn, typeBtn, dupBtn, resetBtn, delBtn;
+    juce::TextButton addBtn, typeBtn, dupBtn, resetBtn, delBtn, chainSave, chainLoad;
+    std::unique_ptr<juce::FileChooser> chooser;
     std::unique_ptr<Spectrum> analyzer; std::unique_ptr<FxVisual> visual;
     std::unique_ptr<EqGraph> eqGraph; std::unique_ptr<ForgeView> forgeView; std::unique_ptr<FxCurveEdit> curveEdit; std::unique_ptr<FxStepEdit> stepEdit;
     juce::Component* view = nullptr; int visualKey = -1;
@@ -2410,11 +2471,24 @@ void FxChainRow::paint (Graphics& g)
     for (int i = 0; i < 3; ++i) g.fillRect (12.0f, b.getCentreY() - 5.0f + (float) i * 4.0f, 10.0f, 1.5f);   // Griff
     g.setFont (theme::font (13.0f)); g.drawText (String (pos + 1), 28, 0, 18, getHeight(), juce::Justification::centredLeft, false);
     g.setColour (on ? theme::ink : theme::dim); g.setFont (theme::font (15.5f, true));
-    g.drawText (U (fxNames()[(size_t) t]), 48, 0, getWidth() - 120, getHeight() - 6, juce::Justification::centredLeft, false);
+    g.drawText (U (fxNames()[(size_t) t]), 48, 0, getWidth() - 190, getHeight() - 6, juce::Justification::centredLeft, false);
     auto led = powerArea().toFloat().withSizeKeepingCentre (14, 14);
     g.setColour (on ? d.acc : theme::well); g.fillEllipse (led);
     g.setColour (theme::dim); g.setFont (theme::font (15.0f));
     g.drawText ("x", removeArea(), juce::Justification::centred, false);
+    {
+        // Rechenzeit und was der Effekt am Pegel macht
+        const float cpu = d.p.slotLoad[(size_t) slot].load() * 100.0f, gain = d.p.slotGain[(size_t) slot].load(), out = d.p.slotOut[(size_t) slot].load();
+        auto info = Rectangle<int> (getWidth() - 140, 4, 74, getHeight() / 2 - 2);
+        g.setFont (theme::font (10.5f));
+        g.setColour (cpu > 15.0f ? theme::hot : theme::dim);
+        g.drawText (String (cpu, 1) + " %", info, juce::Justification::centredRight, false);
+        if (out > 1e-4f)
+        {
+            g.setColour (std::fabs (gain) > 6.0f ? theme::hot : theme::dim);
+            g.drawText ((gain >= 0 ? "+" : "") + String (gain, 1) + " dB", info.translated (0, info.getHeight()), juce::Justification::centredRight, false);
+        }
+    }
     const float mix = d.p.rawValue (slotParam (slot, S_MIX));
     Rectangle<float> bar (48.0f, (float) getHeight() - 9.0f, (float) getWidth() - 120.0f, 3.0f);
     g.setColour (theme::well); g.fillRect (bar); g.setColour (on ? d.acc : theme::dim); g.fillRect (bar.withWidth (bar.getWidth() * mix));
@@ -3147,9 +3221,127 @@ private:
 class PresetsPage : public Ticking, private juce::ListBoxModel
 {
 public:
+    // Bibliothek: Favoriten, Tags und Modus je Preset, in einer kleinen Datei neben den Presets
+    struct Entry { bool fav = false; juce::StringArray tags; int mode = -1; };
+    std::map<String, Entry> lib;
+    static const juce::StringArray& allTags() { static juce::StringArray t { "Hart", "Rollend", "Weich", "Dreckig", "Clean", "Kurz", "Lang", "Melodisch" }; return t; }
+    juce::File libFile() const { return d.p.presetFolder().getChildFile ("bibliothek.xml"); }
+    void loadLib()
+    {
+        lib.clear();
+        if (auto x = juce::XmlDocument::parse (libFile()))
+            for (auto* e : x->getChildIterator())
+            { Entry en; en.fav = e->getBoolAttribute ("fav"); en.tags = juce::StringArray::fromTokens (e->getStringAttribute ("tags"), ",", ""); en.mode = e->getIntAttribute ("mode", -1); lib[e->getStringAttribute ("name")] = en; }
+        bool changed = false;
+        for (auto& f : files)
+        {
+            auto& en = lib[f.getFileNameWithoutExtension()];
+            if (en.mode < 0) { en.mode = readMode (f); changed = true; }      // einmal lesen, dann gemerkt
+        }
+        if (changed) saveLib();
+    }
+    void saveLib()
+    {
+        juce::XmlElement x ("TKLIB");
+        for (auto& [n, en] : lib)
+        { auto* e = x.createNewChildElement ("P"); e->setAttribute ("name", n); e->setAttribute ("fav", en.fav); e->setAttribute ("tags", en.tags.joinIntoString (",")); e->setAttribute ("mode", en.mode); }
+        x.writeTo (libFile());
+    }
+    static int readMode (const juce::File& f)
+    {
+        juce::FileInputStream raw (f); if (raw.failedToOpen()) return 0;
+        juce::GZIPDecompressorInputStream gz (raw);
+        auto xml = juce::parseXML (gz.readEntireStreamAsString()); if (xml == nullptr) return 0;
+        const String id (params()[(size_t) G_MODE].id);
+        for (auto* e : xml->getChildIterator()) if (e->getStringAttribute ("id") == id) return juce::jlimit (0, NUM_MODES - 1, e->getIntAttribute ("value"));
+        return 0;
+    }
+    void filter()
+    {
+        shown.clear();
+        const auto q = search.getText().trim().toLowerCase();
+        for (int i = 0; i < files.size(); ++i)
+        {
+            const auto n = files[i].getFileNameWithoutExtension(); const auto& en = lib[n];
+            if (q.isNotEmpty() && ! n.toLowerCase().contains (q) && ! en.tags.joinIntoString (" ").toLowerCase().contains (q)) continue;
+            if (d.e.presetFilter == 1 && ! en.fav) continue;
+            if (d.e.presetFilter >= 2 && en.mode != d.e.presetFilter - 2) continue;
+            bool tagsOk = true;
+            for (auto& t : d.e.presetTags) if (! en.tags.contains (t)) tagsOk = false;
+            if (tagsOk) shown.push_back (i);
+        }
+        list.updateContent(); list.repaint();
+    }
+    /** Preset vorhoeren, ohne es zu laden: ein zweiter, unsichtbarer Tekkforge rendert es */
+    void preview (const juce::File& f)
+    {
+        if (pv == nullptr) { pv = std::make_unique<TekkforgeProcessor>(); pv->prepareToPlay (juce::jmax (22050.0, d.p.getSampleRate()), 512); }
+        if (! pv->loadPresetFile (f)) return;
+        juce::String msg;
+        const int mode = (int) pv->rawValue (G_MODE);
+        auto snd = pv->renderSound (modeIsMono (mode) ? 29 : 60, msg);
+        if (snd != nullptr) d.p.playPreview (std::shared_ptr<const SampleData> (std::move (snd)));
+        playing = f.getFileNameWithoutExtension(); list.repaint();
+    }
+    void tagMenu (int fileIndex)
+    {
+        const auto n = files[fileIndex].getFileNameWithoutExtension();
+        juce::PopupMenu m;
+        for (int i = 0; i < allTags().size(); ++i) m.addItem (i + 1, allTags()[i], true, lib[n].tags.contains (allTags()[i]));
+        m.addSeparator(); m.addItem (100, lib[n].fav ? U ("Favorit entfernen") : U ("Als Favorit markieren"));
+        m.showMenuAsync (juce::PopupMenu::Options(), [sp = SafePointer<PresetsPage> (this), n] (int r)
+        {
+            if (sp == nullptr || r == 0) return;
+            auto& en = sp->lib[n];
+            if (r == 100) en.fav = ! en.fav;
+            else { const auto t = allTags()[r - 1]; if (en.tags.contains (t)) en.tags.removeString (t); else en.tags.add (t); }
+            sp->saveLib(); sp->filter();
+        });
+    }
     explicit PresetsPage (Ed& ed) : d (ed)
     {
         files = d.p.listPresets();
+        loadLib();
+        search.setTextToShowWhenEmpty (U ("Suchen (Name oder Tag)"), theme::dim);
+        search.setColour (juce::TextEditor::backgroundColourId, theme::well); search.setColour (juce::TextEditor::textColourId, theme::ink);
+        search.setColour (juce::TextEditor::outlineColourId, theme::line); search.setFont (theme::font (14.0f));
+        search.setText (d.e.presetSearch, false);
+        search.onTextChange = [this] { d.e.presetSearch = search.getText(); filter(); };
+        addAndMakeVisible (search);
+        static const char* fl[5] = { "Alle", "Favoriten", "Melo", "Stab", "Kick" };
+        for (int i = 0; i < 5; ++i)
+        {
+            auto b = std::make_unique<juce::TextButton> (U (fl[i]));
+            const bool on = d.e.presetFilter == i;
+            b->setColour (juce::TextButton::buttonColourId, on ? d.acc : theme::well); b->setColour (juce::TextButton::textColourOffId, on ? theme::well : theme::ink);
+            b->setColour (juce::ComboBox::outlineColourId, theme::line);
+            b->onClick = [this, i] { d.e.presetFilter = i; d.e.requestRebuild(); };
+            addAndMakeVisible (*b); filterBtns.push_back (std::move (b));
+        }
+        for (auto& t : allTags())
+        {
+            auto b = std::make_unique<juce::TextButton> (t);
+            const bool on = d.e.presetTags.contains (t);
+            b->setColour (juce::TextButton::buttonColourId, on ? d.acc.withAlpha (0.7f) : theme::well); b->setColour (juce::TextButton::textColourOffId, on ? theme::well : theme::dim);
+            b->setColour (juce::ComboBox::outlineColourId, theme::line);
+            b->onClick = [this, t] { if (d.e.presetTags.contains (t)) d.e.presetTags.removeString (t); else d.e.presetTags.add (t); d.e.requestRebuild(); };
+            addAndMakeVisible (*b); tagBtns.push_back (std::move (b));
+        }
+        // Zufall mit Sperren
+        static const char* gn[TekkforgeProcessor::RG_COUNT] = { "Quelle", "Hüllkurve", "Pitch", "Filter", "Drive", "FX", "", "", "" };
+        for (int g = 0; g < TekkforgeProcessor::RG_COUNT; ++g)
+        {
+            auto b = std::make_unique<juce::TextButton> (g >= TekkforgeProcessor::RG_LAYER0 ? U (layerName (d.mode, g - TekkforgeProcessor::RG_LAYER0)) : U (gn[g]));
+            const bool locked = (d.e.randLock >> g) & 1;
+            b->setButtonText ((locked ? U ("🔒 ") : String()) + b->getButtonText());
+            b->setColour (juce::TextButton::buttonColourId, locked ? theme::plateHi : theme::well); b->setColour (juce::TextButton::textColourOffId, locked ? theme::dim : theme::ink);
+            b->setColour (juce::ComboBox::outlineColourId, theme::line);
+            b->onClick = [this, g] { d.e.randLock ^= (1 << g); d.e.requestRebuild(); };
+            addAndMakeVisible (*b); lockBtns.push_back (std::move (b));
+        }
+        dice.setButtonText (U ("Würfeln")); dice.setColour (juce::TextButton::buttonColourId, d.acc); dice.setColour (juce::TextButton::textColourOffId, theme::well);
+        dice.onClick = [this] { d.p.randomize (d.e.randLock); d.e.status = U ("Neu gewürfelt. Strg+Z holt den alten Sound zurück."); d.e.requestRebuild(); };
+        addAndMakeVisible (dice);
         list.setModel (this); list.setRowHeight (34);
         list.setColour (juce::ListBox::backgroundColourId, theme::well);
         list.setOutlineThickness (0);
@@ -3175,30 +3367,48 @@ public:
         add (render, "Sound fertig rendern", [this] { d.e.askRenderSound(); });
         add (remove, "Preset löschen", [this]
         {
-            const int r = list.getSelectedRow();
-            if (r < 0 || r >= files.size()) return;
+            const int sel = list.getSelectedRow();
+            if (sel < 0 || sel >= (int) shown.size()) return;
+            const int r = shown[(size_t) sel];
             d.e.status = files[r].moveToTrash() ? U ("In den Papierkorb gelegt: ") + files[r].getFileNameWithoutExtension() : U ("Löschen ist fehlgeschlagen.");
             d.e.requestRebuild();
         });
     }
     ~PresetsPage() override { list.setModel (nullptr); }
-    int getNumRows() override { return files.size(); }
+    int getNumRows() override { return (int) shown.size(); }
     void paintListBoxItem (int row, Graphics& g, int w, int h, bool selected) override
     {
-        if (row >= files.size()) return;
+        if (row >= (int) shown.size()) return;
+        const auto& f = files[shown[(size_t) row]]; const auto n = f.getFileNameWithoutExtension(); const auto& en = lib[n];
         if (selected) { g.setColour (d.acc.withAlpha (0.25f)); g.fillRect (0, 0, w, h); }
+        g.setColour (en.fav ? Colour (0xffffd84a) : theme::line); g.setFont (theme::font (17.0f));
+        g.drawText (en.fav ? U ("★") : U ("☆"), 6, 0, 24, h, juce::Justification::centred, false);
+        if (en.mode >= 0) { g.setColour (theme::accent (en.mode)); g.fillRoundedRectangle (34.0f, (float) h * 0.5f - 4.0f, 8.0f, 8.0f, 2.0f); }
         g.setColour (theme::ink); g.setFont (theme::font (15.0f));
-        g.drawText (files[row].getFileNameWithoutExtension(), 12, 0, w - 24, h, juce::Justification::centredLeft, true);
+        g.drawText (n, 50, 0, w - 220, h, juce::Justification::centredLeft, true);
+        g.setColour (theme::dim); g.setFont (theme::font (11.5f));
+        g.drawText (en.tags.joinIntoString (" · "), w - 210, 0, 160, h, juce::Justification::centredRight, true);
+        const bool pl = n == playing;
+        g.setColour (pl ? d.acc : theme::ink); g.setFont (theme::font (15.0f));
+        g.drawText (U ("▶"), w - 40, 0, 34, h, juce::Justification::centred, false);
     }
-    void listBoxItemDoubleClicked (int row, const juce::MouseEvent&) override { loadRow (row); }
-    void selectedRowsChanged (int row) override { if (row >= 0 && row < files.size() && ! loading) loadRow (row); }
+    void listBoxItemClicked (int row, const juce::MouseEvent& e) override
+    {
+        if (row < 0 || row >= (int) shown.size()) return;
+        const int fi = shown[(size_t) row];
+        if (e.mods.isPopupMenu()) { tagMenu (fi); return; }
+        if (e.x < 30) { auto& en = lib[files[fi].getFileNameWithoutExtension()]; en.fav = ! en.fav; saveLib(); list.repaint(); return; }
+        if (e.x > list.getWidth() - 46) { preview (files[fi]); return; }
+        loadRow (fi);
+    }
+    void listBoxItemDoubleClicked (int, const juce::MouseEvent&) override {}
     void loadRow (int row)
     {
         loading = true;
         d.e.status = d.p.loadPresetFile (files[row]) ? U ("Geladen: ") + files[row].getFileNameWithoutExtension() : U ("Dieses Preset lässt sich nicht lesen.");
         d.e.requestRebuild();
     }
-    Rectangle<int> themeArea() const { auto b = getLocalBounds(); b.removeFromLeft (b.getWidth() / 2 + 8); b.removeFromTop (262); return b; }
+    Rectangle<int> themeArea() const { auto b = getLocalBounds(); b.removeFromLeft (b.getWidth() / 2 + 8); b.removeFromTop (402); return b; }
     Rectangle<int> swatch (int i) const
     {
         // 16 Designs plus Kachel fuer den Designer, drei Spalten
@@ -3210,6 +3420,12 @@ public:
         auto b = getLocalBounds();
         auto left = b.removeFromLeft (b.getWidth() / 2 - 8); b.removeFromLeft (16);
         left.removeFromTop (28);
+        auto sr = left.removeFromTop (32); search.setBounds (sr.removeFromLeft (sr.getWidth() * 2 / 5)); sr.removeFromLeft (6);
+        for (auto& x : filterBtns) x->setBounds (sr.removeFromLeft (sr.getWidth() / (int) (filterBtns.size() - (size_t) (&x - &filterBtns[0]))).withTrimmedRight (3));
+        left.removeFromTop (5);
+        auto tr = left.removeFromTop (26);
+        for (size_t i = 0; i < tagBtns.size(); ++i) tagBtns[i]->setBounds (tr.removeFromLeft (tr.getWidth() / (int) (tagBtns.size() - i)).withTrimmedRight (3));
+        left.removeFromTop (6);
         list.setBounds (left);
         b.removeFromTop (28);
         name.setBounds (b.removeFromTop (36)); b.removeFromTop (8);
@@ -3219,6 +3435,13 @@ public:
         exportB.setBounds (r.removeFromLeft (w).withTrimmedRight (4)); importB.setBounds (r.withTrimmedLeft (4));
         b.removeFromTop (8); r = b.removeFromTop (36);
         reset.setBounds (r.removeFromLeft (w).withTrimmedRight (4)); render.setBounds (r.withTrimmedLeft (4));
+        b.removeFromTop (12);
+        randTitle = b.removeFromTop (22);
+        auto rr = b.removeFromTop (30); dice.setBounds (rr.removeFromLeft (110)); rr.removeFromLeft (6);
+        for (int i = 0; i < 6; ++i) lockBtns[(size_t) i]->setBounds (rr.removeFromLeft (rr.getWidth() / (6 - i)).withTrimmedRight (3));
+        b.removeFromTop (4); auto r2 = b.removeFromTop (28); r2.removeFromLeft (116);
+        for (int i = 6; i < (int) lockBtns.size(); ++i) lockBtns[(size_t) i]->setBounds (r2.removeFromLeft (r2.getWidth() / ((int) lockBtns.size() - i)).withTrimmedRight (3));
+        filter();
     }
     void paint (Graphics& g) override
     {
@@ -3226,11 +3449,17 @@ public:
         g.drawText (U ("Deine Presets"), 0, 2, 300, 22, juce::Justification::centredLeft, false);
         auto ra = getLocalBounds(); ra.removeFromLeft (ra.getWidth() / 2 + 8);
         g.drawText (U ("Speichern"), ra.getX(), 2, 300, 22, juce::Justification::centredLeft, false);
-        g.drawText (U ("Farbdesign"), ra.getX(), 236, 300, 22, juce::Justification::centredLeft, false);
+        g.drawText (U ("Farbdesign"), ra.getX(), themeArea().getY() - 24, 300, 22, juce::Justification::centredLeft, false);
+        g.drawText (U ("Zufall (Schloss = bleibt wie es ist)"), randTitle, juce::Justification::centredLeft, false);
         if (d.e.status.isNotEmpty())
         {
             g.setColour (theme::dim); g.setFont (theme::font (13.0f));
-            g.drawText (d.e.status, ra.getX(), 200, ra.getWidth(), 32, juce::Justification::centredLeft, true);
+            g.drawText (d.e.status, ra.getX(), 172, ra.getWidth(), 28, juce::Justification::centredLeft, true);
+        }
+        if (! files.isEmpty() && shown.empty())
+        {
+            g.setColour (theme::dim); g.setFont (theme::font (15.0f));
+            g.drawText (U ("Kein Preset passt zum Filter."), list.getBounds().toFloat(), juce::Justification::centred, false);
         }
         if (files.isEmpty())
         {
@@ -3269,6 +3498,10 @@ private:
     Ed& d; juce::ListBox list { "presets" }; juce::TextEditor name;
     juce::TextButton save, exportB, importB, reset, remove, render;
     juce::Array<juce::File> files; bool loading = false;
+    std::vector<int> shown; juce::TextEditor search; String playing;
+    std::vector<std::unique_ptr<juce::TextButton>> filterBtns, tagBtns, lockBtns; juce::TextButton dice;
+    Rectangle<int> randTitle;
+    std::unique_ptr<TekkforgeProcessor> pv;
 };
 
 // ---------------- Seite: Guide ---------------------------------------------
@@ -4267,6 +4500,7 @@ void TekkforgeEditor::timerCallback()
         lastTheme = theme::version; ctx->acc = theme::accent (mode); look->accent = ctx->acc; live->sync(); repaint();
     }
     if (mode != lastMode || theme::version != lastTheme || proc.sampleVersion.load() != lastSample) { rebuild(); return; }
+    if (const int cv = proc.ccVersion.load(); cv != lastCc) { if (lastCc >= 0) proc.saveCcMap(); lastCc = cv; }
     // Live-Hintergrund: Zeit, Puls bei der Kick, Ringwellen
     if (live->step (juce::jmax (proc.meterL.load(), proc.meterR.load()))) repaint();
     if (const int fv = proc.fxVersion.load(); fv != lastFx) { lastFx = fv; if (pageIndex == 2) { rebuild(); return; } }
