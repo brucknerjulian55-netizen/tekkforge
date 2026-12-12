@@ -75,7 +75,9 @@ public:
 
     // FX-Kette: je Position der Slot, der dort laeuft. Leere Slots stehen hinten.
     std::array<std::atomic<int>, tk::NUM_SLOTS> fxOrder;
-    tk::FxCurves fxCurves;                                 // gezeichnete Kurven (Waveshaper, Sidechain), wandern mit ins Preset
+    tk::FxCurves fxCurves;
+    std::array<std::atomic<int>, tk::NUM_SLOTS> fxBranch;          // Zweig je Slot (0 = A, 1 = B parallel)
+    std::array<std::atomic<float>, tk::NUM_FX_SCOPES> branchMix;   // Mischung der Zweige je Bereich                                 // gezeichnete Kurven (Waveshaper, Sidechain), wandern mit ins Preset
     void resetFxCurve (int slot, int type);
 
     // Kick-Seite: gezeichnete Huellkurven, Kickbass-Rolle, Phasen-Check
@@ -127,6 +129,7 @@ public:
     std::array<std::atomic<float>, tk::NUM_SLOTS> slotLoad;
     /** Setzt die Kurve so, dass sie genau wie die klassischen Regler klingt (Startpunkt beim Umschalten) */
     void shapeFromClassic (int mode, int layer, int which);
+    void resetEnvShapes();
     /** Korrelation von Topkick und Bass unter 200 Hz in den ersten 60 ms: unter 0 loeschen sie sich teilweise aus */
     float phaseCheck (int mode, int a, int b);
     void resetFxOrder();

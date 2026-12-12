@@ -79,6 +79,7 @@ TekkforgeProcessor::TekkforgeProcessor()
     resetFxOrder();
     for (int sl = 0; sl < NUM_SLOTS; ++sl) resetFxCurve (sl, FX_OFF);
     for (auto& x : slotLoad) x.store (0);
+    resetEnvShapes();
     for (auto& x : slotOut) x.store (0);
     for (auto& x : slotGain) x.store (0);
     for (auto& c : ccMap) c.store (-1);
@@ -87,7 +88,7 @@ TekkforgeProcessor::TekkforgeProcessor()
     undoTrigger.fn = [this] { takeUndo(); };
     engine.fxOrder = fxOrder.data();
     engine.fxCurves = &fxCurves;
-    engine.envShapes = &envShapes; engine.roll = &roll;
+    engine.envShapes = &envShapes; engine.roll = &roll; engine.fxBranch = fxBranch.data(); engine.branchMix = branchMix.data();
     engine.curves = &curves;
     engine.modView = &modView;
     engine.samples = samples;
@@ -177,7 +178,8 @@ void TekkforgeProcessor::resetFxCurve (int slot, int type)
 }
 void TekkforgeProcessor::resetFxOrder()
 {
-    for (int i = 0; i < NUM_SLOTS; ++i) fxOrder[(size_t) i].store (i);
+    for (int i = 0; i < NUM_SLOTS; ++i) { fxOrder[(size_t) i].store (i); fxBranch[(size_t) i].store (0); }
+    for (auto& m : branchMix) m.store (0.5f);
     ++fxVersion;
 }
 int TekkforgeProcessor::fxPosition (int slot) const
@@ -250,6 +252,7 @@ int TekkforgeProcessor::addFx (int scope, int type, int atIndex)
 }
 void TekkforgeProcessor::removeFx (int slot)
 {
+    fxBranch[(size_t) slot].store (0);
     disconnectTargets (slotParam (slot, 0), slotParam (slot, S_COUNT - 1));
     setFxType (slot, FX_OFF);
     moveFx (slot, 0);
@@ -266,16 +269,28 @@ int TekkforgeProcessor::duplicateFx (int slot)
         p->beginChangeGesture(); p->setValueNotifyingHost (param (slotParam (slot, k))->getValue()); p->endChangeGesture();
     }
     for (int i = 0; i < FX_CURVE_POINTS; ++i) fxCurves[(size_t) s][(size_t) i].store (fxCurves[(size_t) slot][(size_t) i].load());
+    fxBranch[(size_t) s].store (fxBranch[(size_t) slot].load());
     ++fxVersion;
     return s;
 }
 
+void TekkforgeProcessor::resetEnvShapes()
+{
+    for (int i = 0; i < (int) envShapes.size(); ++i)
+    {
+        auto& e = envShapes[(size_t) i]; e.on.store (0);
+        if (i % ENV_KINDS == 2) e.set ({ { 0, 1, 0 }, { 1, 1, 0 } });    // Drive: gleichbleibend
+        else e.set ({ { 0, 1, 0 }, { 1, 0, 0 } });
+    }
+}
 void TekkforgeProcessor::shapeFromClassic (int mode, int layer, int which)
 {
     markChanged();
     const auto q = [&] (int p) { return rawValue (modeParam (mode, Y (layer, p))); };
     std::vector<std::array<float, 3>> pts;
-    if (which == 0)
+    if (which == 2)
+        pts = { { 0.0f, 1.0f, 0.0f }, { 0.15f, 1.0f, 0.0f }, { 1.0f, 1.0f, 0.0f } };      // Drive: gleichbleibend, Punkte zum Formen
+    else if (which == 0)
     {
         // Tonhoehe: (1 - x)^Kurve, an sieben Stellen abgetastet
         const float pC = 1.0f + q (LY_PCURVE) * 9.0f;
@@ -701,11 +716,17 @@ std::unique_ptr<juce::XmlElement> TekkforgeProcessor::stateToXml()
         for (int k = 0; k < e.count.load(); ++k) { t.add (juce::String (e.x[k].load(), 4)); t.add (juce::String (e.y[k].load(), 4)); t.add (juce::String (e.c[k].load(), 3)); }
         es.setProperty ("e" + juce::String (i), t.joinIntoString (","), nullptr);
     }
+    es.setProperty ("stride", ENV_KINDS, nullptr);
     es.setProperty ("roll", juce::String (roll.on.load()) + "," + juce::String (roll.layer.load()) + "," + juce::String (roll.rate.load()), nullptr);
     state.addChild (es, -1, nullptr);
     juce::StringArray ord;
     for (int i = 0; i < NUM_SLOTS; ++i) ord.add (juce::String (fxSlotAt (i)));
     state.setProperty ("fxorder", ord.joinIntoString (","), nullptr);
+    juce::StringArray br, bm;
+    for (int i = 0; i < NUM_SLOTS; ++i) br.add (juce::String (fxBranch[(size_t) i].load()));
+    for (auto& m : branchMix) bm.add (juce::String (m.load(), 3));
+    state.setProperty ("fxbranch", br.joinIntoString (","), nullptr);
+    state.setProperty ("fxbmix", bm.joinIntoString (","), nullptr);
     state.setProperty ("format", 6, nullptr);
     return state.createXml();
 }
@@ -843,6 +864,11 @@ void TekkforgeProcessor::stateFromXml (const juce::XmlElement& xml)
             if (ok) for (int i = 0; i < NUM_SLOTS; ++i) fxOrder[(size_t) i].store (ord[i].getIntValue());
         }
         state.removeProperty ("fxorder", nullptr);
+        auto br = juce::StringArray::fromTokens (state.getProperty ("fxbranch").toString(), ",", "");
+        if (br.size() == NUM_SLOTS) for (int i = 0; i < NUM_SLOTS; ++i) fxBranch[(size_t) i].store (br[i].getIntValue() != 0 ? 1 : 0);
+        auto bm = juce::StringArray::fromTokens (state.getProperty ("fxbmix").toString(), ",", "");
+        if (bm.size() == NUM_FX_SCOPES) for (int i = 0; i < NUM_FX_SCOPES; ++i) branchMix[(size_t) i].store (juce::jlimit (0.0f, 1.0f, bm[i].getFloatValue()));
+        state.removeProperty ("fxbranch", nullptr); state.removeProperty ("fxbmix", nullptr);
     }
     for (int sl = 0; sl < NUM_SLOTS; ++sl) resetFxCurve (sl, (int) state.getChildWithProperty ("id", "s" + juce::String (sl) + "_type").getProperty ("value", 0));
     if (auto c = state.getChildWithName ("FXCURVES"); c.isValid())
@@ -855,13 +881,16 @@ void TekkforgeProcessor::stateFromXml (const juce::XmlElement& xml)
         }
         state.removeChild (c, nullptr);
     }
-    for (auto& e : envShapes) { e.on.store (0); e.set ({ { 0, 1, 0 }, { 1, 0, 0 } }); }
+    resetEnvShapes();
     roll.on.store (0); roll.layer.store (1); roll.rate.store (2);
     if (auto c = state.getChildWithName ("ENVSHAPES"); c.isValid())
     {
+        const int stride = (int) c.getProperty ("stride", 2);       // 0.6 und 0.7 hatten zwei Kurven je Ebene
         for (int i = 0; i < (int) envShapes.size(); ++i)
         {
-            auto t = juce::StringArray::fromTokens (c.getProperty ("e" + juce::String (i)).toString(), ",", "");
+            const int src = stride == ENV_KINDS ? i : (i % ENV_KINDS < stride ? (i / ENV_KINDS) * stride + i % ENV_KINDS : -1);
+            if (src < 0) continue;
+            auto t = juce::StringArray::fromTokens (c.getProperty ("e" + juce::String (src)).toString(), ",", "");
             if (t.size() < 2) continue;
             const int n = juce::jlimit (2, ENV_NODES, t[1].getIntValue());
             if (t.size() < 2 + n * 3) continue;
@@ -968,7 +997,7 @@ std::unique_ptr<SampleData> TekkforgeProcessor::renderSound (int note, juce::Str
 
     auto eng = std::make_unique<Engine>();
     eng->allocate ((float) rate * (float) factor); eng->setSampleRate ((float) rate * (float) factor);
-    eng->curves = &curves; eng->samples = samples; eng->fxOrder = fxOrder.data(); eng->fxCurves = &fxCurves; eng->envShapes = &envShapes; eng->roll = &roll; eng->reset();
+    eng->curves = &curves; eng->samples = samples; eng->fxOrder = fxOrder.data(); eng->fxCurves = &fxCurves; eng->envShapes = &envShapes; eng->roll = &roll; eng->fxBranch = fxBranch.data(); eng->branchMix = branchMix.data(); eng->reset();
 
     std::unique_ptr<juce::dsp::Oversampling<float>> over;
     if (q > 0)
@@ -1059,7 +1088,7 @@ void TekkforgeProcessor::resetToDefaults()
     for (int l = 0; l < NUM_LFOS; ++l) shapeLane (l, 3);
     resetFxOrder();
     for (int sl = 0; sl < NUM_SLOTS; ++sl) resetFxCurve (sl, FX_OFF);
-    for (auto& e : envShapes) { e.on.store (0); e.set ({ { 0, 1, 0 }, { 1, 0, 0 } }); }
+    resetEnvShapes();
     roll.on.store (0); roll.layer.store (1); roll.rate.store (2);
     ++kickVersion;
     currentPreset = {};

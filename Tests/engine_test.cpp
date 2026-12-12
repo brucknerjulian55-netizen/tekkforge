@@ -1,4 +1,5 @@
 // Prueft die Klangerzeugung ohne JUCE: g++ -std=c++17 -O2 -ISource Tests/engine_test.cpp -o engine_test
+#include "dsp/KickAnalysis.h"
 #include "dsp/SampleAnalysis.h"
 #include <cstdio>
 #include <fstream>
@@ -275,6 +276,43 @@ int main()
         std::printf ("Gezeichnete Huellkurve: bei 70%% %.3f, danach %.3f\n", mid, after);
         check (mid > 0.3f && after < 0.01f, "gezeichnete Lautstaerke");
         a.on = 0; eng->envShapes = nullptr; eng->roll = nullptr;
+    }
+
+    // Paket 3: Parallel-Zweig, Drive-Kurve, Kick-Analyse
+    {
+        std::array<std::atomic<int>, NUM_SLOTS> br; std::array<std::atomic<float>, NUM_FX_SCOPES> bm;
+        for (auto& b : br) b = 0; for (auto& m : bm) m = 0.0f;
+        eng->fxBranch = br.data(); eng->branchMix = bm.data();
+        auto v = defaults(); v[G_MODE] = KICK; v[G_LIMIT] = 0;
+        std::vector<float> L0, R0, L1, R1;
+        eng->reset(); render (*eng, v, 33, 0.3f, 0.3f, L0, R0);
+        v[(size_t) slotParam (0, S_TYPE)] = FX_DIST; v[(size_t) slotParam (0, S_MIX)] = 1; br[0] = 1;   // Distortion nur in Zweig B, Mischung 0 = nur A
+        eng->reset(); render (*eng, v, 33, 0.3f, 0.3f, L1, R1);
+        double diff = 0; for (size_t i = 0; i < L0.size(); ++i) diff = std::max (diff, (double) std::fabs (L0[i] - L1[i]));
+        check (diff < 1e-4, "Zweig B mit Mischung 0 ist still");
+        bm[0] = 1.0f; eng->reset(); render (*eng, v, 33, 0.3f, 0.3f, L1, R1);
+        diff = 0; for (size_t i = 0; i < L0.size(); ++i) diff = std::max (diff, (double) std::fabs (L0[i] - L1[i]));
+        check (diff > 0.05, "Zweig B mit Mischung 1 klingt verzerrt");
+        eng->fxBranch = nullptr; eng->branchMix = nullptr;
+
+        EnvShapes shapes; eng->envShapes = &shapes;
+        auto w = defaults(); w[G_MODE] = KICK; w[G_LIMIT] = 0;
+        w[(size_t) modeParam (KICK, Y (1, LY_SOLO))] = 1; w[(size_t) modeParam (KICK, Y (1, LY_DRV))] = 0.8f;
+        eng->reset(); render (*eng, w, 33, 0.3f, 0.3f, L0, R0);
+        auto& ds = shapes[(size_t) envShapeIndex (KICK, 1, 2)]; ds.set ({ { 0, 1, 0 }, { 0.05f, 0, 0 }, { 1, 0, 0 } }); ds.on = 1;
+        eng->reset(); render (*eng, w, 33, 0.3f, 0.3f, L1, R1);
+        const auto hf = [] (const std::vector<float>& x, size_t a, size_t b) { double h = 0, e = 0; for (size_t i = a + 2; i < b; ++i) { const double d2 = x[i] - 2 * x[i - 1] + x[i - 2]; h += d2 * d2; e += (double) x[i] * x[i]; } return h / (e + 1e-12); };
+        const size_t a0 = (size_t) (44100 * 0.08), a1 = (size_t) (44100 * 0.2);
+        std::printf ("Drive-Kurve: Hoehen im Tail mit vollem Drive %.5f, mit Kurve auf 0 %.5f\n", hf (L0, a0, a1), hf (L1, a0, a1));
+        check (hf (L1, a0, a1) < hf (L0, a0, a1) * 0.7, "Drive-Kurve macht den Tail sauberer");
+        eng->envShapes = nullptr;
+
+        // Analyse einer synthetischen Kick: 500 -> 52 Hz
+        std::vector<float> x ((size_t) 44100); double ph = 0;
+        for (size_t i = 0; i < x.size(); ++i) { const float t = (float) i / 44100.0f, f = 52.0f + 448.0f * std::exp (-t / 0.01f); ph += 6.283185307 * f / 44100.0; x[i] = (float) std::sin (ph) * std::exp (-t / 0.1f); }
+        const auto r = analyzeKick (x, 44100.0f);
+        std::printf ("Kick-Analyse: %.0f -> %.1f Hz, %.1f Halbtoene, %.0f ms\n", r.startHz, r.endHz, r.pitchSemis, r.lengthMs);
+        check (r.ok && std::fabs (r.endHz - 52.0f) < 1.5f && std::fabs (r.startHz - 500.0f) < 40.0f, "Kick-Analyse findet Start und Tail");
     }
 
     // Stimmung

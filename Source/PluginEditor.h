@@ -37,7 +37,9 @@ public:
     int specMode = 0, sampleView = 0, guideView = 0, recipe = 0, sampleOsc = 0, fxScope = 0, envTab = 0, lfoTab = 0, layerTab = 1, eqScope = 0, eqBand = 0, eqRange = 0, fxBand = 0, kickLayer = 0, designSlot = 11, presetFilter = 0, randLock = 0;
     juce::String presetSearch; juce::StringArray presetTags;
     float phaseResult = -2.0f;      // letzter Phasen-Check, -2 = noch keiner
-    struct KickStats { float punch = 0, sub = 0, click = 0, length = 0; };
+    struct KickStats { float punch = 0, sub = 0, click = 0, length = 0, tailHz = 0; };
+    int songKey = -1;
+    juce::String kickInfo;          // Tonart fuer den Stimmungs-Check: 0..11 Dur, 12..23 Moll, -1 = keine
     KickStats kickStats();
     bool auditionOn = true;   // gemerkte Ansichten
 

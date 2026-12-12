@@ -3,6 +3,7 @@
 #include "ui/Themes.h"
 #include "ui/Live.h"
 #include "dsp/SampleAnalysis.h"
+#include "dsp/KickAnalysis.h"
 #include <mutex>
 using namespace tk;
 using juce::Colour; using juce::Graphics; using juce::Rectangle; using juce::String; using juce::Path;
@@ -717,7 +718,7 @@ struct TekkforgeEditor::Preview : public juce::Thread
     explicit Preview (TekkforgeProcessor& pr) : juce::Thread ("Tekkforge Vorschau"), p (pr)
     {
         engine = std::make_unique<Engine>();
-        engine->allocate (44100.0f); engine->setSampleRate (44100.0f); engine->curves = &p.curves; engine->samples = p.samples; engine->fxOrder = p.fxOrder.data(); engine->fxCurves = &p.fxCurves; engine->envShapes = &p.envShapes;
+        engine->allocate (44100.0f); engine->setSampleRate (44100.0f); engine->curves = &p.curves; engine->samples = p.samples; engine->fxOrder = p.fxOrder.data(); engine->fxCurves = &p.fxCurves; engine->envShapes = &p.envShapes; engine->fxBranch = p.fxBranch.data(); engine->branchMix = p.branchMix.data();
         startThread (juce::Thread::Priority::low);
     }
     ~Preview() override { stopThread (2000); }
@@ -789,6 +790,19 @@ struct TekkforgeEditor::Preview : public juce::Thread
             stats.punch = rms > 1e-5f ? juce::jlimit (-24.0f, 40.0f, 20.0f * std::log10 (pk / rms + 1e-6f)) : 0.0f;
             stats.sub = eAll > 0 ? (float) (eSub / eAll) : 0.0f; stats.click = eAll > 0 ? (float) (eClick / eAll) : 0.0f;
             stats.length = (float) lastLoud / 44.1f;
+            {
+                // Tonhoehe des Tails: Nulldurchgaenge zwischen 40 und 85 Prozent der hoerbaren Laenge, nach Tiefpass
+                const int a0 = (int) (lastLoud * 0.4f), a1 = (int) (lastLoud * 0.85f);
+                float lp1 = 0, lp2 = 0, prev = 0; const float k = 1.0f - std::exp (-2.0f * 3.14159265f * 300.0f / 44100.0f);
+                double firstX = -1, lastX = -1; int cycles = 0;
+                for (int i = 0; i < a1 && i < n; ++i)
+                {
+                    lp1 += k * (L[(size_t) i] - lp1); lp2 += k * (lp1 - lp2);
+                    if (i > a0 && prev <= 0 && lp2 > 0) { const double xc = i - 1 + (-prev) / (lp2 - prev + 1e-12f); if (firstX < 0) firstX = xc; else ++cycles; lastX = xc; }
+                    prev = lp2;
+                }
+                stats.tailHz = cycles >= 2 ? (float) (cycles * 44100.0 / (lastX - firstX)) : 0.0f;
+            }
             waveLo = std::move (lo); waveHi = std::move (hi); staticSpec = std::move (spec); duration = secs; ++version;
         }
     }
@@ -2186,6 +2200,16 @@ public:
         addAndMakeVisible (addBtn);
         for (auto* b : { &chainSave, &chainLoad }) { styleBtn (*b, false); addAndMakeVisible (*b); }
         chainSave.setButtonText (U ("Kette speichern")); chainLoad.setButtonText (U ("Kette laden"));
+        hasBranch = std::any_of (chain.begin(), chain.end(), [this] (int sl) { return d.p.fxBranch[(size_t) sl].load() != 0; });
+        if (hasBranch)
+        {
+            branchMix.setSliderStyle (juce::Slider::LinearHorizontal); branchMix.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+            branchMix.setRange (0.0, 1.0, 0.01); branchMix.setValue (d.p.branchMix[(size_t) scope].load(), juce::dontSendNotification);
+            branchMix.setColour (juce::Slider::trackColourId, d.acc); branchMix.setColour (juce::Slider::backgroundColourId, theme::well);
+            branchMix.onValueChange = [this] { d.p.branchMix[(size_t) scope].store ((float) branchMix.getValue()); repaint(); };
+            branchMix.onDragEnd = [this] { d.p.markChanged(); };
+            addAndMakeVisible (branchMix);
+        }
         chainSave.setEnabled (! chain.empty());
         chainSave.onClick = [this]
         {
@@ -2329,6 +2353,7 @@ public:
         juce::PopupMenu m;
         m.addItem (1, U ("Effekt wechseln ...")); m.addItem (2, U ("Duplizieren"), (int) chain.size() < scopeCount (scope));
         m.addItem (3, U ("Nach oben"), row.pos > 0); m.addItem (4, U ("Nach unten"), row.pos < (int) chain.size() - 1);
+        m.addItem (6, U ("Parallel laufen lassen (Zweig B)"), true, d.p.fxBranch[(size_t) row.slot].load() != 0);
         m.addSeparator(); m.addItem (5, U ("Entfernen"));
         const int slot = row.slot, pos = row.pos;
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&row), [sp = juce::Component::SafePointer<FxPage> (this), slot, pos] (int r)
@@ -2340,6 +2365,7 @@ public:
             if (r == 3) d.p.moveFx (slot, pos - 1);
             if (r == 4) d.p.moveFx (slot, pos + 1);
             if (r == 5) d.p.removeFx (slot);
+            if (r == 6) { d.p.fxBranch[(size_t) slot].store (d.p.fxBranch[(size_t) slot].load() != 0 ? 0 : 1); d.p.markChanged(); }
             d.e.requestRebuild();
         });
     }
@@ -2355,6 +2381,7 @@ public:
         for (auto& r : rows) r->setBounds (left.removeFromTop (50).withTrimmedBottom (5));
         addBtn.setBounds (left.removeFromTop (40)); left.removeFromTop (6);
         auto cr = left.removeFromTop (30); chainSave.setBounds (cr.removeFromLeft (cr.getWidth() / 2).withTrimmedRight (3)); chainLoad.setBounds (cr.withTrimmedLeft (3));
+        if (hasBranch) { left.removeFromTop (8); branchArea = left.removeFromTop (40); branchMix.setBounds (branchArea.withTrimmedTop (18)); }
         hintArea = left.removeFromBottom (60);
 
         right = b;
@@ -2424,6 +2451,12 @@ public:
     void paintOverChildren (Graphics& g) override
     {
         if (dropLine >= 0) { g.setColour (d.acc); g.fillRoundedRectangle (0.0f, (float) dropLine - 1.5f, 300.0f, 3.0f, 1.5f); }
+        if (hasBranch)
+        {
+            const int pc = juce::roundToInt (d.p.branchMix[(size_t) scope].load() * 100.0f);
+            g.setColour (theme::dim); g.setFont (theme::font (12.0f));
+            g.drawText (U ("Zweig A ") + String (100 - pc) + U (" %   ·   Zweig B ") + String (pc) + " %", branchArea.removeFromTop (18), juce::Justification::centredLeft, false);
+        }
     }
     void tick() override
     {
@@ -2454,6 +2487,7 @@ private:
     std::vector<std::unique_ptr<FxChainRow>> rows;
     std::vector<std::unique_ptr<juce::TextButton>> scopeTabs;
     juce::TextButton addBtn, typeBtn, dupBtn, resetBtn, delBtn, chainSave, chainLoad;
+    juce::Slider branchMix; bool hasBranch = false; Rectangle<int> branchArea;
     std::unique_ptr<juce::FileChooser> chooser;
     std::unique_ptr<Spectrum> analyzer; std::unique_ptr<FxVisual> visual;
     std::unique_ptr<EqGraph> eqGraph; std::unique_ptr<ForgeView> forgeView; std::unique_ptr<FxCurveEdit> curveEdit; std::unique_ptr<FxStepEdit> stepEdit;
@@ -2470,6 +2504,12 @@ void FxChainRow::paint (Graphics& g)
     g.setColour (theme::dim);
     for (int i = 0; i < 3; ++i) g.fillRect (12.0f, b.getCentreY() - 5.0f + (float) i * 4.0f, 10.0f, 1.5f);   // Griff
     g.setFont (theme::font (13.0f)); g.drawText (String (pos + 1), 28, 0, 18, getHeight(), juce::Justification::centredLeft, false);
+    if (d.p.fxBranch[(size_t) slot].load() != 0)
+    {
+        // Zweig B: eigener Streifen und Kennzeichen
+        g.setColour (theme::hot); g.fillRoundedRectangle (b.getRight() - 6.0f, 6.0f, 3.0f, b.getHeight() - 12.0f, 1.5f);
+        g.setFont (theme::font (10.5f, true)); g.drawText ("B", 28, 2, 18, 12, juce::Justification::centredLeft, false);
+    }
     g.setColour (on ? theme::ink : theme::dim); g.setFont (theme::font (15.5f, true));
     g.drawText (U (fxNames()[(size_t) t]), 48, 0, getWidth() - 190, getHeight() - 6, juce::Justification::centredLeft, false);
     auto led = powerArea().toFloat().withSizeKeepingCentre (14, 14);
@@ -2651,6 +2691,7 @@ public:
     Rectangle<float> area() const { return getLocalBounds().toFloat().reduced (16.0f, 12.0f).withTrimmedTop (20.0f).withTrimmedBottom (14.0f); }
     float classic (float x) const
     {
+        if (which == 2) return 1.0f;
         if (which == 0) return std::pow (1.0f - x, 1.0f + q (LY_PCURVE) * 9.0f);
         const float tA = juce::jmax (q (LY_ATT), 0.2f), tD = juce::jmax (q (LY_LEN), 1.0f), t = x * (tA + tD);
         const float sus = q (LY_HOLD) > 0.5f ? q (LY_SUS) : 0.0f;
@@ -2671,13 +2712,13 @@ public:
         for (int i = 1; i < 8; ++i) g.drawVerticalLine ((int) (b.getX() + b.getWidth() * (float) i / 8.0f), b.getY(), b.getBottom());
         for (int i = 1; i < 4; ++i) g.drawHorizontalLine ((int) (b.getY() + b.getHeight() * (float) i / 4.0f), b.getX(), b.getRight());
         // Achsen: Zeit unten, Wert links
-        const float totalMs = which == 0 ? q (LY_PTIME) : juce::jmax (q (LY_ATT), 0.2f) + q (LY_LEN);
+        const float totalMs = which == 0 ? q (LY_PTIME) : juce::jmax (q (LY_ATT), 0.2f) + q (LY_LEN);   // Drive laeuft wie die Lautstaerke
         g.setColour (theme::dim); g.setFont (theme::font (11.5f));
         for (int i = 0; i <= 4; ++i)
             g.drawText (String (juce::roundToInt (totalMs * (float) i / 4.0f)) + " ms", Rectangle<float> (b.getX() + b.getWidth() * (float) i / 4.0f - 30, b.getBottom() + 1, 60, 13), juce::Justification::centred, false);
-        g.drawText (which == 0 ? "+" + String (juce::roundToInt (q (LY_PAMT))) + " st" : String ("100 %"), Rectangle<float> (b.getX() + 4, b.getY(), 80, 14), juce::Justification::centredLeft, false);
+        g.drawText (which == 0 ? "+" + String (juce::roundToInt (q (LY_PAMT))) + " st" : which == 2 ? U ("voller Drive") : String ("100 %"), Rectangle<float> (b.getX() + 4, b.getY(), 120, 14), juce::Justification::centredLeft, false);
         g.setColour (theme::ink); g.setFont (theme::font (14.0f, true));
-        g.drawText (which == 0 ? U ("Tonhöhe") : U ("Lautstärke"), getLocalBounds().reduced (16, 4).removeFromTop (18), juce::Justification::centredLeft, false);
+        g.drawText (which == 0 ? U ("Tonhöhe") : which == 2 ? U ("Drive über die Zeit") : U ("Lautstärke"), getLocalBounds().reduced (16, 4).removeFromTop (18), juce::Justification::centredLeft, false);
         Path p;
         for (int i = 0; i <= 300; ++i)
         {
@@ -2691,7 +2732,8 @@ public:
         if (! on())
         {
             g.setColour (theme::dim); g.setFont (theme::font (13.0f));
-            g.drawText (U ("Klassische Kurve aus den Reglern. „Zeichnen“ macht daraus Punkte zum Ziehen."), b.reduced (10), juce::Justification::topRight, false);
+            g.drawText (which == 2 ? U ("Drive bleibt gleich. „Zeichnen“: z. B. harter Anschlag, sauberer Tail.")
+                                   : U ("Klassische Kurve aus den Reglern. „Zeichnen“ macht daraus Punkte zum Ziehen."), b.reduced (10), juce::Justification::topRight, false);
             return;
         }
         const int n = sh().count.load();
@@ -2710,7 +2752,7 @@ public:
         if (hotNode >= 0)
         {
             const float val = sh().y[hotNode].load();
-            const String t = String (sh().x[hotNode].load() * totalMs, 1) + " ms  " + (which == 0 ? String (val * q (LY_PAMT), 1) + " st" : String (val * 100.0f, 0) + " %");
+            const String t = String (sh().x[hotNode].load() * totalMs, 1) + " ms  " + (which == 0 ? String (val * q (LY_PAMT), 1) + " st" : String (juce::roundToInt (val * 100.0f)) + " %");
             g.setColour (theme::ink); g.setFont (theme::font (12.5f, true));
             g.drawText (t, b.reduced (8).removeFromBottom (18), juce::Justification::centredRight, false);
         }
@@ -2816,11 +2858,11 @@ private:
     Ed& d; float last = -1;
 };
 
-class KickPage : public Ticking
+class KickPage : public Ticking, public juce::FileDragAndDropTarget
 {
 public:
     KickPage (Ed& ed, std::function<int (std::vector<float>&, std::vector<float>&, float&)> waveSrc)
-        : d (ed), layer (juce::jlimit (0, NUM_LAYERS - 1, ed.e.kickLayer)), pitch (ed, layer, 0), amp (ed, layer, 1), wave (ed, std::move (waveSrc)), meter (ed)
+        : d (ed), layer (juce::jlimit (0, NUM_LAYERS - 1, ed.e.kickLayer)), pitch (ed, layer, 0), amp (ed, layer, 1), drive (ed, layer, 2), wave (ed, std::move (waveSrc)), meter (ed)
     {
         for (int l = 0; l < NUM_LAYERS; ++l)
         {
@@ -2831,7 +2873,7 @@ public:
             b->onClick = [this, l] { d.e.kickLayer = l; d.e.requestRebuild(); };
             addAndMakeVisible (*b); layerTabs.push_back (std::move (b));
         }
-        for (int w = 0; w < 2; ++w)
+        for (int w = 0; w < 3; ++w)
         {
             auto& t = toggles[w]; auto& c = copyBtn[w];
             const bool on = d.p.envShapes[(size_t) envShapeIndex (d.mode, layer, w)].on.load() != 0;
@@ -2850,7 +2892,8 @@ public:
         const auto knob = [this] (int p, const char* name) { knobs.push_back (std::make_unique<Knob> (d, modeParam (d.mode, Y (layer, p)), U (name))); addAndMakeVisible (*knobs.back()); };
         knob (LY_PAMT, "Pitch Menge"); knob (LY_PTIME, "Pitch Zeit"); knob (LY_PCURVE, "Pitch Kurve"); knob (LY_GLIDE, "Tail Pitch");
         knob (LY_ATT, "Attack"); knob (LY_LEN, U ("Länge").toRawUTF8()); knob (LY_CURVE, "Kurve"); knob (LY_REL, "Release");
-        addAndMakeVisible (pitch); addAndMakeVisible (amp); addAndMakeVisible (wave); addAndMakeVisible (meter);
+        knob (LY_DRV, "Drive"); knob (LY_DRVTONE, "Drive Ton"); knob (LY_DRV2, "Drive 2"); knob (LY_LOWCUT, "Lowcut");
+        addAndMakeVisible (pitch); addAndMakeVisible (amp); addAndMakeVisible (drive); addAndMakeVisible (wave); addAndMakeVisible (meter);
 
         // Kickbass-Rolle
         rollBtn.setButtonText (d.p.roll.on.load() ? U ("Rolle an") : U ("Rolle aus"));
@@ -2888,6 +2931,130 @@ public:
             d.e.phaseResult = d.p.phaseCheck (d.mode, 0, 1); d.e.requestRebuild();
         };
         flipBtn.setVisible (d.e.phaseResult < -0.05f && d.e.phaseResult > -1.5f);
+
+        for (auto* b : { &analyseBtn, &clickBtn, &keyBtn, &tuneBtn })
+        { b->setColour (juce::TextButton::buttonColourId, theme::well); b->setColour (juce::TextButton::textColourOffId, theme::ink); b->setColour (juce::ComboBox::outlineColourId, theme::line); addAndMakeVisible (*b); }
+        analyseBtn.setButtonText (U ("Kick-Sample analysieren ..."));
+        analyseBtn.onClick = [this]
+        {
+            chooser = std::make_unique<juce::FileChooser> (U ("Kick-Sample wählen"), juce::File::getSpecialLocation (juce::File::userMusicDirectory), "*.wav;*.aif;*.aiff;*.flac;*.mp3");
+            chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [sp = SafePointer<KickPage> (this)] (const juce::FileChooser& c)
+            { if (sp != nullptr && c.getResult().existsAsFile()) sp->analyse (c.getResult()); });
+        };
+        clickBtn.setButtonText (U ("Klick erzeugen ▾"));
+        clickBtn.onClick = [this]
+        {
+            juce::PopupMenu m;
+            static const char* names[6] = { "Knack", "Tick", "Beater", "Snap", "Holz", "Knall" };
+            for (int i = 0; i < 6; ++i) { m.addItem (1 + i, U (names[i]) + U (" (hell)")); m.addItem (11 + i, U (names[i]) + U (" (dunkel)")); }
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&clickBtn), [sp = SafePointer<KickPage> (this)] (int r)
+            { if (sp != nullptr && r > 0) sp->makeClick ((r - 1) % 10, r > 10); });
+        };
+        static const char* keys[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "H" };
+        keyBtn.setButtonText (d.e.songKey < 0 ? U ("Tonart wählen ▾") : U ("Tonart: ") + keys[d.e.songKey % 12] + (d.e.songKey >= 12 ? "-Moll" : "-Dur"));
+        keyBtn.onClick = [this]
+        {
+            juce::PopupMenu m, dur, moll;
+            for (int i = 0; i < 12; ++i) { dur.addItem (1 + i, String (keys[i]) + "-Dur", true, d.e.songKey == i); moll.addItem (13 + i, String (keys[i]) + "-Moll", true, d.e.songKey == 12 + i); }
+            m.addSubMenu ("Moll", moll); m.addSubMenu ("Dur", dur);
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&keyBtn), [sp = SafePointer<KickPage> (this)] (int r) { if (sp != nullptr && r > 0) { sp->d.e.songKey = r - 1; sp->d.e.requestRebuild(); } });
+        };
+        tuneBtn.setButtonText (U ("Auf Tonart ziehen"));
+        tuneBtn.onClick = [this] { pullToKey(); };
+    }
+    /** Naechster Ton der Tonart zu einer MIDI-Tonhoehe (mit Kommastellen) */
+    float nearestInKey (float midi) const
+    {
+        static const int dur[7] = { 0, 2, 4, 5, 7, 9, 11 }, moll[7] = { 0, 2, 3, 5, 7, 8, 10 };
+        const int root = d.e.songKey % 12; const int* sc = d.e.songKey >= 12 ? moll : dur;
+        float best = midi, dist = 1e9f;
+        for (int oct = -1; oct <= 1; ++oct)
+            for (int k = 0; k < 7; ++k)
+            {
+                const float cand = (float) ((int) std::floor (midi / 12.0f) * 12 + oct * 12 + root + sc[k]);
+                if (std::fabs (cand - midi) < dist) { dist = std::fabs (cand - midi); best = cand; }
+            }
+        return best;
+    }
+    void pullToKey()
+    {
+        const auto st = d.e.kickStats();
+        if (d.e.songKey < 0 || st.tailHz < 20.0f) return;
+        const float midi = 69.0f + 12.0f * std::log2 (st.tailHz / 440.0f), delta = nearestInKey (midi) - midi;
+        // ganze Halbtoene auf Tune, der Rest in Cent auf Fein, fuer die gewaehlte Ebene
+        PRef tu { d.p.param (modeParam (d.mode, Y (layer, LY_TUNE))) }, fi { d.p.param (modeParam (d.mode, Y (layer, LY_FINE))) };
+        float semis = tu.real() + std::round (delta), cents = fi.real() + (delta - std::round (delta)) * 100.0f;
+        if (cents > 50.0f) { cents -= 100.0f; semis += 1.0f; } else if (cents < -50.0f) { cents += 100.0f; semis -= 1.0f; }
+        tu.begin(); tu.setReal (semis); tu.end(); fi.begin(); fi.setReal (cents); fi.end();
+        d.p.auditionNow.store (true);
+    }
+    void analyse (const juce::File& f)
+    {
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> rd (fm.createReaderFor (f));
+        if (rd == nullptr) { d.e.kickInfo = U ("Die Datei lässt sich nicht lesen."); repaint(); return; }
+        const int n = (int) std::min<juce::int64> (rd->lengthInSamples, (juce::int64) (rd->sampleRate * 3.0));
+        juce::AudioBuffer<float> buf ((int) rd->numChannels, n); rd->read (&buf, 0, n, 0, true, true);
+        std::vector<float> mono ((size_t) n);
+        for (int c = 0; c < buf.getNumChannels(); ++c) for (int i = 0; i < n; ++i) mono[(size_t) i] += buf.getSample (c, i) / (float) buf.getNumChannels();
+        const auto r = analyzeKick (mono, (float) rd->sampleRate);
+        if (! r.ok) { d.e.kickInfo = U ("Keine klare Kick erkannt (Tail sollte zwischen 20 und 400 Hz liegen)."); repaint(); return; }
+        const auto set = [this] (int p, float real) { PRef x { d.p.param (modeParam (d.mode, Y (layer, p))) }; x.begin(); x.setReal (real); x.end(); };
+        // Sinus als Quelle, dann Tonhoehe, Laenge und beide Kurven aus der Analyse
+        set (LY_SRC, 0); set (LY_TABLE, 0); set (LY_WAVE, 0); set (LY_MUTE, 0); set (LY_HOLD, 0);
+        set (LY_PAMT, r.pitchSemis); set (LY_PTIME, r.pitchMs); set (LY_ATT, juce::jmax (0.0f, r.attackMs)); set (LY_LEN, juce::jmax (5.0f, r.lengthMs - r.attackMs));
+        auto& ps = d.p.envShapes[(size_t) envShapeIndex (d.mode, layer, 0)]; ps.set (r.pitchNodes); ps.on.store (1);
+        auto& as = d.p.envShapes[(size_t) envShapeIndex (d.mode, layer, 1)]; as.set (r.ampNodes); as.on.store (1);
+        ++d.p.kickVersion; d.p.markChanged(); d.p.auditionNow.store (true);
+        static const char* names[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "H" };
+        d.e.kickInfo = f.getFileNameWithoutExtension() + ": " + String (juce::roundToInt (r.startHz)) + U (" → ") + String (r.endHz, 1) + " Hz ("
+                       + names[((r.endNote % 12) + 12) % 12] + String (r.endNote / 12 - 1) + "), " + String (r.pitchSemis, 1) + U (" Halbtöne in ") + String (juce::roundToInt (r.pitchMs)) + " ms, "
+                       + String (juce::roundToInt (r.lengthMs)) + " ms lang." + (r.click > 0.3f ? U (" Viel Klick: Klick-Ebene dazunehmen.") : String());
+        d.e.requestRebuild();
+    }
+    /** Klick als Sample erzeugen und auf die dritte Ebene legen */
+    void makeClick (int type, bool dark)
+    {
+        const float sr = 44100.0f; const int n = (int) (sr * 0.045f);
+        std::vector<float> x ((size_t) n); juce::Random rng (1234 + type);
+        float bp1 = 0, bp2 = 0, hp = 0;
+        const float bright = dark ? 0.55f : 1.0f;
+        for (int i = 0; i < n; ++i)
+        {
+            const float t = (float) i / sr, nz = rng.nextFloat() * 2.0f - 1.0f;
+            float v = 0;
+            switch (type)
+            {
+                case 0: v = std::sin (6.2831853f * 2800.0f * bright * t) * std::exp (-t / 0.0015f) + 0.5f * nz * std::exp (-t / 0.0008f); break;          // Knack
+                case 1: { const float h = nz - hp; hp = nz; v = h * std::exp (-t / (0.0004f / bright)); break; }                                              // Tick
+                case 2: { const float f = 1600.0f * bright, w = 6.2831853f * f / sr, q = 0.15f;                                                               // Beater
+                          bp1 += w * (nz - bp1 - q * bp2); bp2 += w * bp1; v = bp2 * 6.0f * std::exp (-t / 0.004f); break; }
+                case 3: { const float h = nz - hp; hp = nz; v = 0.7f * h * std::exp (-t / 0.002f) + 0.5f * std::sin (6.2831853f * 4500.0f * bright * t) * std::exp (-t / 0.001f); break; }   // Snap
+                case 4: v = (std::sin (6.2831853f * 900.0f * bright * t) + 0.6f * std::sin (6.2831853f * 2300.0f * bright * t)) * std::exp (-t / 0.006f); break;   // Holz
+                default: { const float f = 800.0f + 2200.0f * bright * std::exp (-t / 0.004f); v = 0.6f * nz * std::exp (-t / 0.008f) + std::sin (6.2831853f * f * t) * std::exp (-t / 0.006f); break; } // Knall
+            }
+            x[(size_t) i] = v;
+        }
+        float pk = 0; for (float v : x) pk = juce::jmax (pk, std::fabs (v));
+        for (auto& v : x) v *= 0.9f / juce::jmax (pk, 1e-6f);
+        static const char* names[6] = { "Knack", "Tick", "Beater", "Snap", "Holz", "Knall" };
+        auto dir = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("Tekkforge").getChildFile ("Klicks"); dir.createDirectory();
+        auto file = dir.getChildFile (String ("Klick ") + names[type] + (dark ? " dunkel" : " hell") + ".wav"); file.deleteFile();
+        if (auto os = std::unique_ptr<juce::FileOutputStream> (file.createOutputStream()))
+        {
+            juce::WavAudioFormat wav;
+            if (auto w = std::unique_ptr<juce::AudioFormatWriter> (wav.createWriterFor (os.get(), sr, 1, 24, {}, 0)))
+            {
+                os.release();
+                juce::AudioBuffer<float> b (1, n); b.copyFrom (0, 0, x.data(), n);
+                w->writeFromAudioSampleBuffer (b, 0, n); w.reset();
+                d.e.loadSampleFile (file, 2);
+                const auto set = [this] (int p, float real) { PRef q { d.p.param (modeParam (d.mode, Y (2, p))) }; q.begin(); q.setReal (real); q.end(); };
+                set (LY_LVL, 0.6f); set (LY_PAMT, 0); set (LY_LEN, 45);
+                d.e.kickInfo = U ("Klick „") + names[type] + U ("“ liegt jetzt auf der dritten Ebene. Pegel dort einstellen.");
+                d.e.requestRebuild();
+            }
+        }
     }
     void resized() override
     {
@@ -2896,34 +3063,43 @@ public:
         auto tabs = b.removeFromTop (34);
         for (auto& t : layerTabs) t->setBounds (tabs.removeFromLeft (150).withTrimmedRight (4));
         b.removeFromTop (8);
-        const int h = (b.getHeight() - 8) / 2;
+        const int h = (b.getHeight() - 16) / 3;
         auto top = b.removeFromTop (h); b.removeFromTop (8);
-        layoutEnv (top, 0); layoutEnv (b, 1);
+        auto mid = b.removeFromTop (h); b.removeFromTop (8);
+        layoutEnv (top, 0); layoutEnv (mid, 1); layoutEnv (b, 2);
 
-        right.removeFromTop (4);
-        rightTitles[0] = right.removeFromTop (22);
-        auto r1 = right.removeFromTop (34); rollBtn.setBounds (r1.removeFromLeft (110)); r1.removeFromLeft (4); rollLayerBtn.setBounds (r1.removeFromLeft (140)); r1.removeFromLeft (4); rollRateBtn.setBounds (r1);
-        rightTexts[0] = right.removeFromTop (44);
-        rightTitles[1] = right.removeFromTop (22);
-        phaseBtn.setBounds (right.removeFromTop (34)); right.removeFromTop (4);
-        rightTexts[1] = right.removeFromTop (40);
-        flipBtn.setBounds (right.removeFromTop (30).removeFromLeft (200)); right.removeFromTop (10);
-        rightTitles[2] = right.removeFromTop (22);
-        meter.setBounds (right.removeFromTop (160)); right.removeFromTop (8);
+        right.removeFromTop (2);
+        rightTitles[0] = right.removeFromTop (20);
+        auto r1 = right.removeFromTop (30); rollBtn.setBounds (r1.removeFromLeft (110)); r1.removeFromLeft (4); rollLayerBtn.setBounds (r1.removeFromLeft (140)); r1.removeFromLeft (4); rollRateBtn.setBounds (r1);
+        rightTexts[0] = right.removeFromTop (30);
+        rightTitles[1] = right.removeFromTop (20);
+        auto r2 = right.removeFromTop (30); phaseBtn.setBounds (r2.removeFromLeft (220)); r2.removeFromLeft (4); flipBtn.setBounds (r2);
+        rightTexts[1] = right.removeFromTop (30);
+        rightTitles[3] = right.removeFromTop (20);
+        auto r3 = right.removeFromTop (30); analyseBtn.setBounds (r3.removeFromLeft (220)); r3.removeFromLeft (4); clickBtn.setBounds (r3);
+        rightTexts[2] = right.removeFromTop (44);
+        rightTitles[4] = right.removeFromTop (20);
+        auto r4 = right.removeFromTop (30); keyBtn.setBounds (r4.removeFromLeft (180)); r4.removeFromLeft (4); tuneBtn.setBounds (r4);
+        rightTexts[3] = right.removeFromTop (30);
+        rightTitles[2] = right.removeFromTop (20);
+        meter.setBounds (right.removeFromTop (136)); right.removeFromTop (4);
         wave.setBounds (right);
     }
     void layoutEnv (Rectangle<int> area, int w)
     {
-        auto row = area.removeFromBottom (90);
-        auto btns = row.removeFromRight (150);
-        toggles[w].setBounds (btns.removeFromTop (40).reduced (0, 4)); copyBtn[w].setBounds (btns.removeFromTop (40).reduced (0, 4));
-        for (int k = 0; k < 4; ++k) knobs[(size_t) (w * 4 + k)]->setBounds (row.removeFromLeft (90));
-        (w == 0 ? pitch : amp).setBounds (area.withTrimmedBottom (6));
+        // Kurve links, rechts daneben Knoepfe und Regler, so bleibt fuer drei Kurven genug Hoehe
+        auto side = area.removeFromRight (250); area.removeFromRight (8);
+        auto btns = side.removeFromTop (34);
+        toggles[w].setBounds (btns.removeFromLeft (btns.getWidth() / 2).withTrimmedRight (3)); copyBtn[w].setBounds (btns.withTrimmedLeft (3));
+        side.removeFromTop (4);
+        auto k1 = side.removeFromTop (side.getHeight() / 2), k2 = side;
+        for (int k = 0; k < 4; ++k) knobs[(size_t) (w * 4 + k)]->setBounds ((k < 2 ? k1 : k2).removeFromLeft (125).withSizeKeepingCentre (90, juce::jmin (86, (k < 2 ? k1 : k2).getHeight())));
+        (w == 0 ? pitch : w == 1 ? amp : drive).setBounds (area);
     }
     void paint (Graphics& g) override
     {
-        static const char* titles[3] = { "KICKBASS-ROLLE", "PHASE", "PUNCH-MESSUNG" };
-        for (int i = 0; i < 3; ++i) { g.setColour (d.acc); g.setFont (theme::font (12.5f, true)); g.drawText (titles[i], rightTitles[i], juce::Justification::centredLeft, false); }
+        static const char* titles[5] = { "KICKBASS-ROLLE", "PHASE", "PUNCH-MESSUNG", "KICK-ANALYSE UND KLICK", "STIMMUNG" };
+        for (int i = 0; i < 5; ++i) { g.setColour (d.acc); g.setFont (theme::font (12.5f, true)); g.drawText (titles[i], rightTitles[i], juce::Justification::centredLeft, false); }
         g.setColour (theme::dim); g.setFont (theme::font (12.0f));
         g.drawFittedText (U ("Hältst du die Note, schlägt die gewählte Ebene im Takt neu an. Für rollende Kick-Bässe."), rightTexts[0], juce::Justification::centredLeft, 2);
         String ph = U ("Prüft, ob sich Topkick und Bass im Tiefen verstärken oder auslöschen.");
@@ -2933,19 +3109,35 @@ public:
                                         : U ("Neutral (") + String (c, 2) + U ("): kaum Überlappung im Tiefen.");
         g.setColour (c <= -0.05f && c > -1.5f ? theme::hot : theme::dim);
         g.drawFittedText (ph, rightTexts[1], juce::Justification::centredLeft, 2);
+        g.setColour (theme::dim);
+        g.drawFittedText (d.e.kickInfo.isNotEmpty() ? d.e.kickInfo : U ("Zieh eine Kick hier rein oder wähle sie: Tonhöhe, Länge und Kurven landen auf der gewählten Ebene."), rightTexts[2], juce::Justification::topLeft, 3);
+        const auto st = d.e.kickStats();
+        String tune = U ("Misst den Ton des Tails in der Vorschau.");
+        if (st.tailHz > 20.0f)
+        {
+            static const char* names[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "H" };
+            const float midi = 69.0f + 12.0f * std::log2 (st.tailHz / 440.0f); const int note = (int) std::lround (midi); const int cents = juce::roundToInt ((midi - (float) note) * 100.0f);
+            tune = "Tail " + String (st.tailHz, 1) + " Hz = " + names[((note % 12) + 12) % 12] + String (note / 12 - 1) + " " + (cents >= 0 ? "+" : "") + String (cents) + " ct";
+            if (d.e.songKey >= 0) { const float dlt = nearestInKey (midi) - midi; tune += std::fabs (dlt) < 0.15f ? U (". Passt zur Tonart.") : U (". Daneben um ") + String (dlt, 2) + U (" Halbtöne."); }
+        }
+        g.drawFittedText (tune, rightTexts[3], juce::Justification::centredLeft, 2);
     }
+    bool isInterestedInFileDrag (const juce::StringArray& f) override { return f.size() == 1 && juce::File (f[0]).hasFileExtension ("wav;aif;aiff;flac;mp3"); }
+    void filesDropped (const juce::StringArray& f, int, int) override { analyse (juce::File (f[0])); }
     void tick() override
     {
         Ticking::tick();
-        if (d.p.kickVersion.load() != seenVersion) { seenVersion = d.p.kickVersion.load(); pitch.repaint(); amp.repaint(); }
+        if (d.p.kickVersion.load() != seenVersion) { seenVersion = d.p.kickVersion.load(); pitch.repaint(); amp.repaint(); drive.repaint(); }
     }
 private:
     Ed& d; int layer, seenVersion = -1;
-    EnvNodeEdit pitch, amp; WaveShapeView wave; KickMeter meter;
+    EnvNodeEdit pitch, amp, drive; WaveShapeView wave; KickMeter meter;
     std::vector<std::unique_ptr<juce::TextButton>> layerTabs;
-    juce::TextButton toggles[2], copyBtn[2], rollBtn, rollLayerBtn, rollRateBtn, phaseBtn, flipBtn;
+    juce::TextButton toggles[3], copyBtn[3], rollBtn, rollLayerBtn, rollRateBtn, phaseBtn, flipBtn;
     std::vector<std::unique_ptr<Knob>> knobs;
-    Rectangle<int> rightTitles[3], rightTexts[2];
+    Rectangle<int> rightTitles[5], rightTexts[4];
+    juce::TextButton analyseBtn, clickBtn, keyBtn, tuneBtn;
+    std::unique_ptr<juce::FileChooser> chooser;
 };
 
 // ---------------- Seite: Sample --------------------------------------------

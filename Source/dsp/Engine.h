@@ -155,9 +155,10 @@ struct EnvShape
         count.store (n);
     }
 };
-/** Je Modus und Ebene zwei Kurven: 0 = Tonhoehe, 1 = Lautstaerke */
-using EnvShapes = std::array<EnvShape, NUM_MODES * NUM_LAYERS * 2>;
-constexpr int envShapeIndex (int mode, int layer, int which) { return (mode * NUM_LAYERS + layer) * 2 + which; }
+/** Je Modus und Ebene drei Kurven: 0 = Tonhoehe, 1 = Lautstaerke, 2 = Drive ueber die Zeit (Faktor 0..1 auf den Drive-Regler) */
+constexpr int ENV_KINDS = 3;
+using EnvShapes = std::array<EnvShape, NUM_MODES * NUM_LAYERS * ENV_KINDS>;
+constexpr int envShapeIndex (int mode, int layer, int which) { return (mode * NUM_LAYERS + layer) * ENV_KINDS + which; }
 
 /** Kickbass-Rolle: Solange die Note gehalten wird, startet eine Ebene im Takt neu. */
 struct RollSettings { std::atomic<int> on { 0 }, layer { 1 }, rate { 2 }; };
@@ -219,8 +220,10 @@ public:
             const bool silent = q[LY_MUTE] > 0.5f || (anySolo && q[LY_SOLO] < 0.5f) || q[LY_LVL] + q[LY_SUB] <= 0.0f;
             const EnvShape* ps = shapes != nullptr ? &(*shapes)[(size_t) envShapeIndex (modeNow, l, 0)] : nullptr;
             const EnvShape* as = shapes != nullptr ? &(*shapes)[(size_t) envShapeIndex (modeNow, l, 1)] : nullptr;
+            const EnvShape* ds = shapes != nullptr ? &(*shapes)[(size_t) envShapeIndex (modeNow, l, 2)] : nullptr;
             renderLayer (y, q, smp != nullptr ? smp[l] : nullptr, out[l][0], out[l][1], startAt, n, sr, keyHz (q, baseHz), velGain, silent, stealC, fadeEnd,
-                         ps != nullptr && ps->on.load (std::memory_order_relaxed) ? ps : nullptr, as != nullptr && as->on.load (std::memory_order_relaxed) ? as : nullptr);
+                         ps != nullptr && ps->on.load (std::memory_order_relaxed) ? ps : nullptr, as != nullptr && as->on.load (std::memory_order_relaxed) ? as : nullptr,
+                         ds != nullptr && ds->on.load (std::memory_order_relaxed) ? ds : nullptr);
             any = any || y.alive;
         }
         fade = fadeEnd;
@@ -252,7 +255,7 @@ private:
     };
 
     void renderLayer (Layer& y, const float* q, const SampleData* s, float* L, float* R, int from, int n, float sr, float root, float velGain, bool silent, float stealC, float& fadeOut,
-                      const EnvShape* pShape = nullptr, const EnvShape* aShape = nullptr)
+                      const EnvShape* pShape = nullptr, const EnvShape* aShape = nullptr, const EnvShape* dShape = nullptr)
     {
         const bool holdMode = q[LY_HOLD] > 0.5f;
         if (! heldDown && holdMode && ! y.released) { y.released = true; y.relLevel = y.lastEnv; y.relSmp = 1; }
@@ -275,7 +278,8 @@ private:
         if (ftype == 8)
             for (int k = 0; k < 3; ++k)
                 for (int c = 0; c < 2; ++c) y.fm[k * 2 + c].set (formantHz (q[LY_CUT], k), 0.7f + q[LY_RES] * 0.28f, sr);
-        const float drv = q[LY_DRV], dGain = std::pow (10.0f, drv * 40.0f / 20.0f), dComp = 1.0f / (1.0f + 1.2f * drv);
+        // Drive-Kurve: der Anschlag kann anders verzerrt sein als der Tail (Wert am Anfang des Abschnitts)
+        const float drv = q[LY_DRV] * (dShape != nullptr ? dShape->eval ((float) y.t / (tA + tD)) : 1.0f), dGain = std::pow (10.0f, drv * 40.0f / 20.0f), dComp = 1.0f / (1.0f + 1.2f * drv);
         const float subL = q[LY_SUB], subDiv = std::pow (2.0f, -std::round (q[LY_SUBOCT]));
         const float mul = std::pow (2.0f, (q[LY_TUNE] + q[LY_FINE] * 0.01f) / 12.0f);
         const float panV = std::clamp (q[LY_PAN], -1.0f, 1.0f);
@@ -463,6 +467,8 @@ public:
     const FxCurves* fxCurves = nullptr;        // gezeichnete Kurven der Slots
     const EnvShapes* envShapes = nullptr;      // gezeichnete Huellkurven der Ebenen
     const RollSettings* roll = nullptr;
+    const std::atomic<int>* fxBranch = nullptr;      // je Slot: 0 = Zweig A, 1 = Zweig B (parallel)
+    const std::atomic<float>* branchMix = nullptr;   // je Bereich: 0 = nur A, 1 = nur B
     std::array<double, NUM_SLOTS> slotSeconds {};
     std::array<float, NUM_SLOTS> slotPeakIn {}, slotPeakOut {};   // Rechenzeit je Slot seit der letzten Abfrage   // Reihenfolge der FX-Kette je Bereich, NUM_SLOTS Eintraege; nullptr = Slotnummer
     /** Slot rechnen und seine Zeit messen (nur wenn er etwas tut) */
@@ -475,6 +481,29 @@ public:
         slotSeconds[(size_t) i] += std::chrono::duration<double> (std::chrono::steady_clock::now() - t0).count();
         float pout = 0; for (int k = 0; k < c; ++k) pout = std::max (pout, std::max (std::fabs (L[k]), std::fabs (R[k])));
         slotPeakIn[(size_t) i] = std::max (slotPeakIn[(size_t) i], pin); slotPeakOut[(size_t) i] = std::max (slotPeakOut[(size_t) i], pout);
+    }
+    /** Kette eines Bereichs. Liegen Effekte in Zweig B, laufen sie parallel auf einer Kopie des Eingangs. */
+    void runScope (int scope, float* L, float* R, int c, const float* cur)
+    {
+        const int first = scopeFirst (scope), count = scopeCount (scope);
+        bool anyB = false;
+        if (fxBranch != nullptr)
+            for (int s = 0; s < count; ++s)
+            {
+                const int i = slotAt (first + s);
+                if (fxBranch[i].load (std::memory_order_relaxed) != 0 && cur[slotParam (i, S_TYPE)] >= 0.5f && cur[slotParam (i, S_ON)] > 0.5f) anyB = true;
+            }
+        if (! anyB) { for (int s = 0; s < count; ++s) { const int i = slotAt (first + s); runSlot (i, L, R, c, cur + slotParam (i, 0)); } return; }
+        float bL[MAX_CHUNK], bR[MAX_CHUNK];
+        std::copy (L, L + c, bL); std::copy (R, R + c, bR);
+        for (int s = 0; s < count; ++s)
+        {
+            const int i = slotAt (first + s);
+            if (fxBranch[i].load (std::memory_order_relaxed) != 0) runSlot (i, bL, bR, c, cur + slotParam (i, 0));
+            else runSlot (i, L, R, c, cur + slotParam (i, 0));
+        }
+        const float m = branchMix != nullptr ? std::clamp (branchMix[scope].load (std::memory_order_relaxed), 0.0f, 1.0f) : 0.5f;
+        for (int k = 0; k < c; ++k) { L[k] = L[k] * (1.0f - m) + bL[k] * m; R[k] = R[k] * (1.0f - m) + bR[k] * m; }
     }
     int slotAt (int pos) const
     {
@@ -660,15 +689,11 @@ private:
 
         for (int l = 0; l < NUM_LAYERS; ++l)
         {
-            for (int s = 0; s < SLOTS_PER_LAYER; ++s)
-            {
-                const int i = slotAt (layerSlot (l, s));
-                runSlot (i, buf[l][0], buf[l][1], c, cur + slotParam (i, 0));
-            }
+            runScope (1 + l, buf[l][0], buf[l][1], c, cur);
             eqs[(size_t) l + 1].process (buf[l][0], buf[l][1], c, cur + eqParam (l + 1, 0, 0));
             for (int i = 0; i < c; ++i) { L[i] += buf[l][0][i]; R[i] += buf[l][1][i]; }
         }
-        for (int s = 0; s < NUM_MASTER_SLOTS; ++s) { const int i = slotAt (s); runSlot (i, L, R, c, cur + slotParam (i, 0)); }
+        runScope (0, L, R, c, cur);
         eqs[0].process (L, R, c, cur + eqParam (0, 0, 0));
 
         const float target = dbToGain (cur[G_MASTER]), step = (target - gainNow) / (float) c;
