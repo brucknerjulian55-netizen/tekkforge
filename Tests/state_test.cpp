@@ -205,6 +205,15 @@ int main()
         { const int fl = p.addFx (1, FX_FILTER); setFx (fl, 0, 7); setFx (fl, 1, 600); setFx (fl, 2, 0.85f); te->fxScope = 1; te->selectedSlot = fl; shot ("fx_ladder", 2);
           setFx (fl, 0, 8); shot ("fx_comb", 2); setFx (fl, 0, 10); setFx (fl, 10, 1.5f); shot ("fx_formant", 2); p.removeFx (fl); }
         { te->fxBrowser = true; shot ("fx_browser", 2); te->fxBrowser = false; }
+        for (const auto& [nm, ty] : std::vector<std::pair<const char*, int>> { { "fx_chorus", FX_CHORUS }, { "fx_flanger", FX_FLANGER }, { "fx_phaser", FX_PHASER }, { "fx_reverb", FX_REVERB },
+                                                                              { "fx_tape", FX_TAPE }, { "fx_gate2", FX_GATE }, { "fx_shift", FX_SHIFT }, { "fx_ring", FX_RING }, { "fx_rumble", FX_RUMBLE } })
+        {
+            const int sl = p.addFx (1, ty); te->fxScope = 1; te->selectedSlot = sl;
+            if (ty == FX_CHORUS) setFx (sl, 8, 3);
+            if (ty == FX_TAPE) { setFx (sl, 8, 4); setFx (sl, 0, 0.8f); }
+            if (ty == FX_SHIFT) setFx (sl, 0, 120);
+            shot (nm, 2); p.removeFx (sl);
+        }
         const int gt = p.addFx (1, FX_GATE); setFx (gt, 0, 6); te->fxScope = 1; te->selectedSlot = gt; shot ("fx_gate", 2);
     }
     std::printf ("%s (%d Fehler)\n", fails == 0 ? "alles ok" : "FEHLER", fails);

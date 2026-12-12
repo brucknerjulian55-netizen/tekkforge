@@ -171,7 +171,7 @@ inline const FxP* fxInfo (int type)
     static const FxP dela[FX_PARAMS] = { {"Zeit",1,1500,0.4f,"ms",265}, {"Feedback",0,0.95f,1,"",0.4f}, {"Ton",500,20000,0.35f,"Hz",6000},
                                          {"Lowcut",20,2000,0.35f,"Hz",250}, {"Ping-Pong",0,1,1,"",0.7f}, {"Breite",0,1,1,"",1},
                                          {"Sync",0,1,1,"",1,"Frei|Takt","Takt"}, {"Teiler",0,13,1,"",6,TK_DIVS}, {"Ducking",0,1,1,"",0,nullptr,"Ducking"},
-                                         {"Wow",0,1,1,"",0,nullptr,"Charakter"}, {"Drive",0,24,1,"dB",0}, {"Versatz R",0,30,1,"ms",0} };
+                                         {"Wow",0,1,1,"",0,nullptr,"Charakter"}, {"Drive",0,24,1,"dB",0}, {"Versatz R",0,30,1,"ms",0}, {"Stil",0,2,1,"",0,"Digital|Tape|BBD"} };
     static const FxP reve[FX_PARAMS] = { {"Größe",0,1,1,"",0.6f}, {"Dämpfung",0,1,1,"",0.45f}, {"Breite",0,1,1,"",1},
                                          {"Lowcut",20,2000,0.35f,"Hz",300}, {"Ton",500,20000,0.35f,"Hz",9000}, {"Output",-24,12,1,"dB",0},
                                          {"Pre-Delay",0,200,0.6f,"ms",10,nullptr,"Raum"}, {"Ducking",0,1,1,"",0,nullptr,"Ducking"},

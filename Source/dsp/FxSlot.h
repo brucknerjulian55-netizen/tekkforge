@@ -412,13 +412,16 @@ private:
         float ms = p[0];
         if (p[6] > 0.5f && ctx != nullptr) ms = (float) (fxDivBeats ((int) p[7]) * 60000.0 / std::max (20.0, ctx->bpm));
         const float t = std::clamp (ms * 0.001f * sr, 1.0f, (float) dlLen - 4.0f), pp = p[4], width = p[5];
-        const float tOff = p[11] * 0.001f * sr, wow = p[9] * 0.003f * sr, dg = dbToGain (p[10]), fbNorm = 1.0f / std::sqrt (dg);
+        const int style = (int) p[12];
+        const float tOff = p[11] * 0.001f * sr, wow = (style == 1 ? std::max (p[9], 0.15f) : p[9]) * 0.003f * sr, dg = dbToGain (p[10] + (style == 1 ? 3.0f : 0.0f)), fbNorm = 1.0f / std::sqrt (dg);
+        if (style == 2) for (int c = 0; c < 2; ++c) svf2[c].set (3200.0f, 0.1f, sr);   // BBD: dunkle Eimerkette
         for (int i = 0; i < n; ++i)
         {
             const float duck = duckGain (L[i], R[i], p[8]);
             float tm = t;
             if (wow > 0) { lfo += 0.6f / sr; if (lfo >= 1) lfo -= 1; tm += wow * (1.0f + std::sin (2 * kPi * lfo)); }
-            const float yl = readDl (0, std::min (tm, (float) dlLen - 4.0f)), yr = readDl (1, std::clamp (tm + tOff, 1.0f, (float) dlLen - 4.0f));
+            float yl = readDl (0, std::min (tm, (float) dlLen - 4.0f)), yr = readDl (1, std::clamp (tm + tOff, 1.0f, (float) dlLen - 4.0f));
+            if (style == 2) { yl = svf2[0].process (yl, 0) + (noise() - 0.5f) * 0.0006f; yr = svf2[1].process (yr, 0) + (noise() - 0.5f) * 0.0006f; }
             const float inL = post[0].lp (hp[0].hp (L[i])), inR = post[1].lp (hp[1].hp (R[i]));
             const float m = (inL + inR) * 0.5f;
             dl[0][(size_t) wr] = (inL * (1 - pp) + m * pp) + softClip (((1 - pp) * yl + pp * yr) * p[1] * dg) * fbNorm;

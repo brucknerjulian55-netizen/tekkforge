@@ -90,6 +90,6 @@ Bestehende Typen bleiben (Presets!), werden aufgewertet. Neue Typen werden hinte
 - [x] Verzerrung
 - [x] Filter/EQ
 - [x] Dynamik
-- [ ] Modulation/Raum/Stereo/Utility
+- [x] Modulation/Raum/Stereo/Utility
 - [ ] Effekt-Presets und Effektkopf
 - [ ] Release 2.0.0
