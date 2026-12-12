@@ -315,6 +315,56 @@ int main()
         check (r.ok && std::fabs (r.endHz - 52.0f) < 1.5f && std::fabs (r.startHz - 500.0f) < 40.0f, "Kick-Analyse findet Start und Tail");
     }
 
+    // Neue Effekte aus 2.0 direkt am FxSlot pruefen
+    {
+        auto slot = std::make_unique<FxSlot>(); slot->allocate (SR); slot->setSampleRate (SR);
+        const auto run = [&] (int type, std::vector<std::pair<int, float>> set, std::vector<float>& L, std::vector<float>& R)
+        {
+            float v[S_COUNT]; v[S_ON] = 1; v[S_TYPE] = (float) type; v[S_MIX] = 1;
+            const FxP* info = fxInfo (type);
+            for (int k = 0; k < FX_PARAMS; ++k) v[S_P1 + k] = fxNorm (info[k], info[k].def);
+            for (auto [k, x] : set) v[S_P1 + k] = fxNorm (info[k], x);
+            slot->reset();
+            for (size_t i = 0; i < L.size(); i += MAX_CHUNK) slot->process (L.data() + i, R.data() + i, (int) std::min<size_t> (MAX_CHUNK, L.size() - i), v);
+        };
+        const auto kick = [&] (std::vector<float>& L, std::vector<float>& R)
+        {
+            auto v = defaults(); v[G_MODE] = KICK; v[G_LIMIT] = 0; eng->reset(); render (*eng, v, 33, 0.5f, 0.3f, L, R);
+        };
+        std::vector<float> L, R;
+        // Limiter: +12 dB rein, Decke -1 dB darf nie ueberschritten werden
+        kick (L, R); run (FX_LIMITER, { { 0, 12 }, { 1, -1 } }, L, R);
+        const float lp = std::max (peak (L, 0, 0.5f), peak (R, 0, 0.5f));
+        std::printf ("Limiter: Spitze %.3f (Decke %.3f), Reduktion %.1f dB\n", lp, dbToGain (-1.0f), slot->meter[0].load());
+        check (lp <= dbToGain (-1.0f) + 1e-4f && lp > 0.8f, "Limiter haelt die Decke");
+        // Resonator: Klick rein, Ton A1 (55 Hz) muss raus
+        L.assign ((size_t) (SR * 0.6f), 0); R = L; L[10] = R[10] = 1.0f;
+        run (FX_RESONATOR, { { 0, 9 }, { 1, 1 }, { 4, 2 }, { 7, 0 } }, L, R);
+        const double rh = hzOf (L, 0.1f, 0.5f);
+        std::printf ("Resonator A1: %.2f Hz\n", rh);
+        check (std::fabs (rh - 55.0) < 1.0, "Resonator ist gestimmt");
+        // Utility mono: L == R
+        kick (L, R); for (size_t i = 0; i < L.size(); ++i) R[i] = -0.5f * L[i];
+        run (FX_UTILITY, { { 7, 1 } }, L, R);
+        float dmax = 0; for (size_t i = 0; i < L.size(); ++i) dmax = std::max (dmax, std::fabs (L[i] - R[i]));
+        check (dmax < 1e-6f, "Utility Mono");
+        // Dimension: Mono-Summe bleibt gleich dem Eingang
+        kick (L, R); std::vector<float> L0 = L, R0 = R;
+        run (FX_DIMENSION, { { 1, 1 } }, L, R);
+        float sm = 0, wd = 0; for (size_t i = 0; i < L.size(); ++i) { sm = std::max (sm, std::fabs ((L[i] + R[i]) - (L0[i] + R0[i]))); wd = std::max (wd, std::fabs (L[i] - R[i])); }
+        std::printf ("Dimension: Mono-Abweichung %.6f, Seite %.3f\n", sm, wd);
+        check (sm < 1e-4f && wd > 0.001f, "Dimension bleibt mono-kompatibel");
+        // Jede Filterart: endlich und nicht stumm, auch mit viel Reso
+        for (int t = 0; t <= 10; ++t)
+        {
+            kick (L, R); run (FX_FILTER, { { 0, (float) t }, { 1, 800 }, { 2, 0.9f } }, L, R);
+            bool fin = true; for (float x : L) fin = fin && std::isfinite (x);
+            const float pk = peak (L, 0, 0.5f);
+            std::printf ("Filter %d: Spitze %.2f\n", t, pk);
+            check (fin && pk > 0.01f && pk < 8.0f, "Filterart stabil");
+        }
+    }
+
     // Forge darf der Kick den Druck nicht nehmen: Spitze der ersten 15 ms gegen den Koerper 40-150 ms
     {
         const auto punchDb = [&] (bool forge, bool newWay)

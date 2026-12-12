@@ -175,6 +175,15 @@ int main()
             shot (nm, pg);
         }
         te->selectTheme (0);
+        for (const auto& [nm, ty] : std::vector<std::pair<const char*, int>> { { "fx_resonator", FX_RESONATOR }, { "fx_limiter", FX_LIMITER }, { "fx_utility", FX_UTILITY } })
+        {
+            const int sl = p.addFx (1, ty); te->fxScope = 1; te->selectedSlot = sl;
+            if (ty == FX_RESONATOR) setFx (sl, 2, 3);
+            shot (nm, 2); p.removeFx (sl);
+        }
+        { const int fl = p.addFx (1, FX_FILTER); setFx (fl, 0, 7); setFx (fl, 1, 600); setFx (fl, 2, 0.85f); te->fxScope = 1; te->selectedSlot = fl; shot ("fx_ladder", 2);
+          setFx (fl, 0, 8); shot ("fx_comb", 2); setFx (fl, 0, 10); setFx (fl, 10, 1.5f); shot ("fx_formant", 2); p.removeFx (fl); }
+        { te->fxBrowser = true; shot ("fx_browser", 2); te->fxBrowser = false; }
         const int gt = p.addFx (1, FX_GATE); setFx (gt, 0, 6); te->fxScope = 1; te->selectedSlot = gt; shot ("fx_gate", 2);
     }
     std::printf ("%s (%d Fehler)\n", fails == 0 ? "alles ok" : "FEHLER", fails);

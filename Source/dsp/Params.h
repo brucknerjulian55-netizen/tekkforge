@@ -113,13 +113,15 @@ enum FxType
 {
     FX_OFF = 0, FX_DIST, FX_FILTER, FX_CHORUS, FX_FLANGER, FX_PHASER, FX_DESTRUCTOR,
     FX_CRUSH, FX_DELAY, FX_REVERB, FX_EQ, FX_COMP, FX_CLIP, FX_SIDECHAIN,
-    FX_OTT, FX_TRANSIENT, FX_SHAPER, FX_STEREO, FX_SHIFT, FX_RING, FX_RUMBLE, FX_TAPE, FX_GATE, FX_FORGE, FX_TYPES
+    FX_OTT, FX_TRANSIENT, FX_SHAPER, FX_STEREO, FX_SHIFT, FX_RING, FX_RUMBLE, FX_TAPE, FX_GATE, FX_FORGE,
+    FX_RESONATOR, FX_LIMITER, FX_DIMENSION, FX_UTILITY, FX_TYPES
 };
 inline const std::vector<std::string>& fxNames()
 {
     static const std::vector<std::string> n { "Leer", "Distortion", "Filter", "Chorus", "Flanger", "Phaser",
                                               "Destructor", "Bitcrush", "Delay", "Reverb", "EQ", "Kompressor", "Clipper", "Sidechain",
-                                              "OTT", "Transient", "Waveshaper", "Stereo", "Freq Shift", "Ring Mod", "Rumble", "Tape", "Gate", "Forge" };
+                                              "OTT", "Transient", "Waveshaper", "Stereo", "Freq Shift", "Ring Mod", "Rumble", "Tape", "Gate", "Forge",
+                                              "Resonator", "Limiter", "Dimension", "Utility" };
     return n;
 }
 
@@ -143,10 +145,11 @@ inline const FxP* fxInfo (int type)
                                          {"Asym",0,1,1,"",0.2f}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Output",-24,12,1,"dB",-6},
                                          {"Dynamik",-1,1,1,"",0,nullptr,"Erweitert"}, {"Bereich",0,2,1,"",0,"Stereo|Mitte|Seite"},
                                          {"Vorfilter",0,3,1,"",0,"Aus|Tiefpass|Hochpass|Bandpass","Vorfilter"}, {"Vor-Freq",20,20000,0.3f,"Hz",1000}, {"Vor-Reso",0,1,1,"",0.3f} };
-    static const FxP filt[FX_PARAMS] = { {"Art",0,6,1,"",0,"LP 12|HP 12|BP|Notch|LP 24|HP 24|Peak"}, {"Cutoff",20,20000,0.3f,"Hz",2500}, {"Reso",0,1,1,"",0.2f},
+    static const FxP filt[FX_PARAMS] = { {"Art",0,10,1,"",0,"LP 12|HP 12|BP|Notch|LP 24|HP 24|Peak|Ladder|Comb +|Comb -|Formant"}, {"Cutoff",20,20000,0.3f,"Hz",2500}, {"Reso",0,1,1,"",0.2f},
                                          {"Drive",0,24,1,"dB",0}, {"LFO Rate",0.05f,20,0.4f,"Hz",1}, {"LFO Tiefe",0,1,1,"",0},
                                          TK_SYNC(0),
-                                         {"Env-Folger",-1,1,1,"",0,nullptr,"Hüllkurve"}, {"Env-Tempo",5,500,0.5f,"ms",60} };
+                                         {"Env-Folger",-1,1,1,"",0,nullptr,"Hüllkurve"}, {"Env-Tempo",5,500,0.5f,"ms",60},
+                                         {"Vokal",0,4,1,"",0,nullptr,"Charakter"}, {"Stereo",-12,12,1,"st",0}, {"Output",-24,12,1,"dB",0} };
     static const FxP chor[FX_PARAMS] = { {"Rate",0.05f,8,0.4f,"Hz",0.7f}, {"Tiefe",0,1,1,"",0.45f}, {"Delay",3,40,0.6f,"ms",14},
                                          {"Feedback",0,0.9f,1,"",0.1f}, {"Breite",0,1,1,"",0.9f}, {"Lowcut",20,800,0.4f,"Hz",180},
                                          TK_SYNC(0),
@@ -209,8 +212,20 @@ inline const FxP* fxInfo (int type)
                                          {"Trennung 3",30,18000,0.3f,"Hz",5000}, {"Trennung 4",30,18000,0.3f,"Hz",12000}, {"Auto-Gain",0,1,1,"",1,"Aus|An","Ausgang"}, {"Output",-24,12,1,"dB",0},
                                          TK_FBD("1",0,0), TK_FBD("2",6,9), TK_FB("3",2), TK_FB("4",4), TK_FB("5",1),
                                          {"Punch",0,1,1,"",0.6f,nullptr,"Punch"}, {"Pegel-Angleich",0,1,1,"",1,"Fest|Gemessen"} };
+    static const FxP reso[FX_PARAMS] = { {"Grundton",0,11,1,"",9,"C|C#|D|D#|E|F|F#|G|G#|A|A#|H","Stimmung"}, {"Oktave",0,6,1,"",1,"0|1|2|3|4|5|6"},
+                                         {"Akkord",0,6,1,"",0,"Einzeln|Oktave|Quinte|Dur|Moll|Sus4|Power"}, {"Fein",-100,100,1,"ct",0},
+                                         {"Decay",0.05f,6,0.4f,"s",0.8f,nullptr,"Klang"}, {"Helligkeit",0,1,1,"",0.6f}, {"Drive",0,1,1,"",0}, {"Stereo",0,1,1,"",0.3f},
+                                         {"Lowcut",20,2000,0.35f,"Hz",30,nullptr,"Ausgang"}, {"Output",-24,12,1,"dB",0} };
+    static const FxP limi[FX_PARAMS] = { {"Gain",0,24,1,"dB",0,nullptr,"Pegel"}, {"Decke",-12,0,1,"dB",-0.3f}, {"Release",1,500,0.4f,"ms",60},
+                                         {"Lookahead",0,5,1,"ms",1.5f,nullptr,"Verhalten"}, {"Stil",0,2,1,"",0,"Transparent|Laut|Tekk"}, {"Stereo-Link",0,1,1,"",1} };
+    static const FxP dime[FX_PARAMS] = { {"Größe",0,1,1,"",0.5f}, {"Menge",0,1,1,"",0.5f}, {"Mono bis",20,500,0.4f,"Hz",150}, {"Ton",1000,20000,0.35f,"Hz",12000}, {"Tempo",0.05f,2,0.5f,"Hz",0.3f}, {"Output",-24,12,1,"dB",0} };
+    static const FxP util[FX_PARAMS] = { {"Gain",-36,24,1,"dB",0,nullptr,"Pegel"}, {"Pan",-1,1,1,"",0}, {"Breite",0,2,1,"",1},
+                                         {"Mono-Bass",0,1,1,"",0,"Aus|An","Bass"}, {"Mono bis",20,500,0.4f,"Hz",120},
+                                         {"Phase L",0,1,1,"",0,"Normal|Gedreht","Kanäle"}, {"Phase R",0,1,1,"",0,"Normal|Gedreht"}, {"Mono",0,1,1,"",0,"Aus|An"},
+                                         {"Kanäle",0,3,1,"",0,"Stereo|Links|Rechts|Getauscht"}, {"DC-Filter",0,1,1,"",0,"Aus|An"} };
     switch (type)
     {
+        case FX_RESONATOR: return reso; case FX_LIMITER: return limi; case FX_DIMENSION: return dime; case FX_UTILITY: return util;
         case FX_FORGE: return forg;
         case FX_OTT: return ott; case FX_TRANSIENT: return tran; case FX_SHAPER: return wave; case FX_STEREO: return ster; case FX_SHIFT: return shif;
         case FX_RING: return ring; case FX_RUMBLE: return rumb; case FX_TAPE: return tape; case FX_GATE: return gate;
@@ -372,6 +387,7 @@ inline const char* fxRef (int t)
         case FX_SIDECHAIN: return "wie ShaperBox"; case FX_OTT: return "wie OTT"; case FX_TRANSIENT: return "Transient Shaper"; case FX_SHAPER: return "wie Kilohearts Shaper";
         case FX_STEREO: return "wie Ozone Imager"; case FX_SHIFT: return "Frequency Shifter"; case FX_RING: return "Ring Modulator"; case FX_RUMBLE: return "Hardtekk-Rumble";
         case FX_TAPE: return "wie Kramer Tape"; case FX_GATE: return "Trance Gate"; case FX_FORGE: return "wie Saturn 2";
+        case FX_RESONATOR: return "wie Kilohearts Resonator"; case FX_LIMITER: return "wie Pro-L"; case FX_DIMENSION: return "wie Dimension Expander"; case FX_UTILITY: return "wie Ableton Utility";
         default: return "";
     }
 }
@@ -379,6 +395,19 @@ inline const char* fxHint (int t)
 {
     switch (t)
     {
+        case FX_DIST:       return "15 Kennlinien von Tube bis Lin Fold, mit Vorfilter: nur der gewählte Bereich wird verzerrt.";
+        case FX_FILTER:     return "LP, HP, BP, Ladder, Comb und Formant. Hüllkurvenfolger und LFO bewegen den Cutoff.";
+        case FX_DESTRUCTOR: return "Röhre, Transistor, Tape oder Diode, dazu Fold, Crush und Punish. Thump hebt den Bauch davor.";
+        case FX_CRUSH:      return "Weniger Bits und Samplerate. Anti-Alias macht es weicher, Jitter lässt es leben.";
+        case FX_CLIP:       return "Schneidet Spitzen ab: hart, weich, analog oder Tekk. Die rote Linie ist die Decke.";
+        case FX_DELAY:      return "Echos mit Sync, Ping-Pong, Wow und Sättigung im Rücklauf.";
+        case FX_REVERB:     return "Hall mit Pre-Delay, Dämpfung und Freeze. Lowcut hält den Bass trocken.";
+        case FX_EQ:         return "Sechs Bänder mit Analyzer: grau ist der Eingang, hell der Ausgang.";
+        case FX_COMP:       return "Klassischer Kompressor mit Lookahead, RMS und Sidechain aus anderen Ebenen.";
+        case FX_SIDECHAIN:  return "Duckt im Takt oder auf jede Note. Die Kurve lässt sich frei zeichnen.";
+        case FX_CHORUS:     return "Bis zu vier Stimmen, leicht verstimmt und verzögert. Breite ohne Hall.";
+        case FX_FLANGER:    return "Kurze modulierte Verzögerung mit Rückkopplung, der klassische Düsenjet.";
+        case FX_PHASER:     return "Bis zu 24 Stufen, Rückkopplung und Stereo-Versatz.";
         case FX_OTT:       return "Drei Bänder, oben und unten komprimiert. Macht leise Details laut und alles dicht.";
         case FX_TRANSIENT: return "Formt Anschlag und Ausklang ohne Schwelle. Gut für Klick und kurze Schwänze.";
         case FX_SHAPER:    return "Biegt die Wellenform. Bias bringt gerade Obertöne, Chebyshev klingt metallisch.";
@@ -389,6 +418,10 @@ inline const char* fxHint (int t)
         case FX_TAPE:      return "Sättigung mit Gleichlaufschwankung und Bass-Anhebung.";
         case FX_GATE:      return "Schneidet im Takt des Projekts. Für rollende Bässe und Stotter.";
         case FX_FORGE:     return "Mehrband-Sättigung: bis zu 5 Bänder, jedes mit eigener Art, Drive und Dynamik.";
+        case FX_RESONATOR: return "Gestimmte Saiten, die vom Signal angeregt werden. Macht aus Klick und Rauschen Töne in der Tonart.";
+        case FX_LIMITER:   return "Ziegelwand am Ende der Kette mit Vorausschau. Laut ohne Übersteuern.";
+        case FX_DIMENSION: return "Räumliche Breite nur auf der Seite, die Mitte und der Bass bleiben mono.";
+        case FX_UTILITY:   return "Pegel, Pan, Breite, Mono-Bass und Phase. Das Werkzeug für saubere Ketten.";
         default:           return "";
     }
 }

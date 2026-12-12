@@ -88,7 +88,7 @@ Bestehende Typen bleiben (Presets!), werden aufgewertet. Neue Typen werden hinte
 - [x] B1 Probe
 - [x] B3 Browser
 - [x] Verzerrung
-- [ ] Filter/EQ
+- [x] Filter/EQ
 - [ ] Dynamik
 - [ ] Modulation/Raum/Stereo/Utility
 - [ ] Effekt-Presets und Effektkopf

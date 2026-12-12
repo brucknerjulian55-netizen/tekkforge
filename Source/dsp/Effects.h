@@ -313,4 +313,92 @@ struct AllPass
     }
 };
 
+/** Resonator: bis zu 4 gestimmte Saiten (Kammfilter mit Daempfung) pro Kanal */
+struct Resonator
+{
+    static constexpr int VOICES = 4;
+    std::vector<float> buf[2][VOICES]; int w[2][VOICES] {}; float lp[2][VOICES] {}, hpz[2] {}, peak = 0;
+    void allocate (float maxSr) { for (auto& c : buf) for (auto& b : c) b.assign ((size_t) (maxSr / 18.0f) + 8, 0.0f); }
+    void reset() { for (int c = 0; c < 2; ++c) { for (int v = 0; v < VOICES; ++v) { std::fill (buf[c][v].begin(), buf[c][v].end(), 0.0f); w[c][v] = 0; lp[c][v] = 0; } hpz[c] = 0; } peak = 0; }
+    static int chord (int t, float* st)   // Halbtoene ueber dem Grundton
+    {
+        static const float c[7][4] = { { 0, 0, 0, 0 }, { 0, 12, 0, 0 }, { 0, 7, 0, 0 }, { 0, 4, 7, 12 }, { 0, 3, 7, 12 }, { 0, 5, 7, 12 }, { 0, 7, 12, 19 } };
+        static const int n[7] = { 1, 2, 2, 4, 4, 4, 4 };
+        t = std::clamp (t, 0, 6); for (int k = 0; k < 4; ++k) st[k] = c[t][k]; return n[t];
+    }
+    static float noteHz (const float* p, int k) { float st[4]; chord ((int) p[2], st); return 16.3516f * std::pow (2.0f, p[1] + (p[0] + st[k] + p[3] * 0.01f) / 12.0f); }
+    void process (float* L, float* R, int n, const float* p, float sr)
+    {
+        float st[4]; const int voices = chord ((int) p[2], st);
+        const float a = 0.12f + 0.88f * p[5] * p[5], drive = p[6], out = dbToGain (p[9]) * 0.5f / std::sqrt ((float) voices);
+        const float hpA = std::exp (-2.0f * kPi * p[8] / sr);
+        float d[2][VOICES], fb[2][VOICES]; int len = (int) buf[0][0].size();
+        for (int c = 0; c < 2; ++c)
+            for (int v = 0; v < voices; ++v)
+            {
+                const float det = (c == 0 ? -1.0f : 1.0f) * p[7] * 12.0f;    // Stereo: bis +-12 Cent
+                const float hz = 16.3516f * std::pow (2.0f, p[1] + (p[0] + st[v] + (p[3] + det) * 0.01f) / 12.0f);
+                d[c][v] = std::clamp (sr / hz, 2.0f, (float) len - 3.0f);
+                fb[c][v] = std::pow (0.001f, d[c][v] / (sr * p[4]));             // Decay = Zeit bis -60 dB
+            }
+        float pk = 0;
+        for (int i = 0; i < n; ++i)
+            for (int c = 0; c < 2; ++c)
+            {
+                float* x = c ? R : L;
+                const float in = x[i] - hpz[c]; hpz[c] = hpz[c] * hpA + x[i] * (1 - hpA);   // Lowcut vor den Saiten
+                float y = 0;
+                for (int v = 0; v < voices; ++v)
+                {
+                    auto& b = buf[c][v]; float pos = (float) w[c][v] - d[c][v]; if (pos < 0) pos += (float) len;
+                    const int i0 = (int) pos, i1 = (i0 + 1) % len; const float fr = pos - (float) i0;
+                    const float tap = b[(size_t) i0] + (b[(size_t) i1] - b[(size_t) i0]) * fr;
+                    lp[c][v] += a * (tap - lp[c][v]);
+                    float fbk = lp[c][v] * fb[c][v];
+                    if (drive > 0) fbk = fbk + (softClip (fbk * (1 + drive * 4)) / (1 + drive * 1.5f) - fbk) * drive;
+                    b[(size_t) w[c][v]] = in * 0.5f + fbk;
+                    if (++w[c][v] >= len) w[c][v] = 0;
+                    y += tap;
+                }
+                x[i] = y * out; pk = std::max (pk, std::fabs (x[i]));
+            }
+        peak = pk;
+    }
+};
+
+/** Limiter mit Vorausschau: Gain folgt dem Ziel sofort nach unten (geglaettet ueber die Vorausschau), langsam nach oben */
+struct Limiter
+{
+    std::vector<float> buf[2]; int w = 0; float env = 1, gr = 0;
+    void allocate (float maxSr) { for (auto& b : buf) b.assign ((size_t) (maxSr * 0.006f) + 8, 0.0f); }
+    void reset() { for (auto& b : buf) std::fill (b.begin(), b.end(), 0.0f); w = 0; env = 1; gr = 0; }
+    void process (float* L, float* R, int n, const float* p, float sr)
+    {
+        const float pre = dbToGain (p[0]), ceil = dbToGain (p[1]); const int style = (int) p[4];
+        const int len = (int) buf[0].size(), la = std::clamp ((int) (p[3] * 0.001f * sr), 0, len - 2);
+        const float att = la > 0 ? std::exp (-2.2f / (float) la) : 0.0f;
+        float relMs = p[2]; if (style == 1) relMs *= 0.5f;
+        const float rel = std::exp (-1.0f / (relMs * 0.001f * sr)), link = p[5];
+        float minG = 1;
+        for (int i = 0; i < n; ++i)
+        {
+            float a = L[i] * pre, b = R[i] * pre;
+            if (style == 2) { a = ceil * 1.12f * softClip (a / (ceil * 1.12f)); b = ceil * 1.12f * softClip (b / (ceil * 1.12f)); }   // Tekk: Clipper davor
+            const float pa = std::fabs (a), pb = std::fabs (b), pl = std::max (pa, pb);
+            const float lv = pl * link + 0.5f * (pa + pb) * (1 - link);
+            const float target = lv > ceil ? ceil / lv : 1.0f;
+            env = target < env ? att * env + (1 - att) * target : rel * env + (1 - rel) * target;
+            env = std::min (env, 1.0f);
+            buf[0][(size_t) w] = a; buf[1][(size_t) w] = b;
+            int r = w - la; if (r < 0) r += len;
+            if (++w >= len) w = 0;
+            const float g = std::min (env, target < env && la == 0 ? target : env);
+            L[i] = std::clamp (buf[0][(size_t) r] * g, -ceil, ceil);    // Sicherheits-Clip an der Decke
+            R[i] = std::clamp (buf[1][(size_t) r] * g, -ceil, ceil);
+            minG = std::min (minG, g);
+        }
+        gr = -20.0f * std::log10 (std::max (minG, 1e-6f));
+    }
+};
+
 } // namespace tk

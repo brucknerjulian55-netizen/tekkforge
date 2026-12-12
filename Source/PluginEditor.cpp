@@ -887,17 +887,43 @@ public:
     {
         juce::Graphics g (sonogram); g.fillAll (theme::well);
     }
+    bool probeMode = false;        // true: Ein- und Ausgang des sichtbaren Effekts statt der Summe
     void tick() override
     {
-        const int w = d.p.scopeWrite.load (std::memory_order_acquire), N = 1 << 12;
-        for (int i = 0; i < N; ++i)
+        const int N = 1 << 12;
+        const auto win = [N] (int i) { return 0.5f - 0.5f * std::cos (6.2831853f * (float) i / (float) N); };
+        if (probeMode)
         {
-            const int k = (w - N + i + TekkforgeProcessor::SCOPE) % TekkforgeProcessor::SCOPE;
-            data[(size_t) i] = d.p.scope[(size_t) k].load (std::memory_order_relaxed) * (0.5f - 0.5f * std::cos (6.2831853f * (float) i / (float) N));
+            auto& pr = d.p.fxProbe; const int w = pr.write.load (std::memory_order_acquire), S = tk::FxProbe::SIZE;
+            for (int i = 0; i < N; ++i)
+            {
+                const int k = (w - N + i + S) % S;
+                data[(size_t) i] = pr.out[(size_t) k].load (std::memory_order_relaxed) * win (i);
+                dataIn[(size_t) i] = pr.in[(size_t) k].load (std::memory_order_relaxed) * win (i);
+            }
+            std::fill (dataIn.begin() + N, dataIn.end(), 0.0f);
+            fft.performFrequencyOnlyForwardTransform (dataIn.data());
+        }
+        else
+        {
+            const int w = d.p.scopeWrite.load (std::memory_order_acquire);
+            for (int i = 0; i < N; ++i)
+            {
+                const int k = (w - N + i + TekkforgeProcessor::SCOPE) % TekkforgeProcessor::SCOPE;
+                data[(size_t) i] = d.p.scope[(size_t) k].load (std::memory_order_relaxed) * win (i);
+            }
         }
         std::fill (data.begin() + N, data.end(), 0.0f);
         fft.performFrequencyOnlyForwardTransform (data.data());
-        const float sr = (float) d.p.currentSampleRate();
+        const float sr = probeMode ? d.p.fxProbe.rate.load() : (float) d.p.currentSampleRate();
+        if (probeMode)
+            for (int i = 0; i < 256; ++i)
+            {
+                const float bin = xHz ((float) i / 255.0f) / sr * (float) N;
+                const int a = juce::jlimit (1, N / 2 - 2, (int) bin);
+                const float db = 20.0f * std::log10 (juce::jmax (dataIn[(size_t) a], dataIn[(size_t) a + 1]) * 4.0f / (float) N + 1e-5f);
+                inSmooth[(size_t) i] = juce::jmax (db, inSmooth[(size_t) i] - 2.5f);
+            }
         for (int i = 0; i < 256; ++i)
         {
             const float hz = xHz ((float) i / 255.0f), bin = hz / sr * (float) N;
@@ -982,6 +1008,23 @@ public:
             }
             else
             {
+                if (probeMode)
+                {
+                    // Eingang des Effekts: graue Flaeche, Ausgang darueber als helle Linie (wie Pro-Q Pre/Post)
+                    Path pin; bool anyIn = false;
+                    for (int i = 0; i < 256; ++i)
+                    {
+                        const float x = b.getX() + (float) i / 255.0f * b.getWidth(), y = Y (inSmooth[(size_t) i]);
+                        if (inSmooth[(size_t) i] > -70.0f) anyIn = true;
+                        if (i == 0) pin.startNewSubPath (x, y); else pin.lineTo (x, y);
+                    }
+                    if (anyIn)
+                    {
+                        Path f (pin); f.lineTo (b.getRight(), b.getBottom()); f.lineTo (b.getX(), b.getBottom()); f.closeSubPath();
+                        g.setColour (theme::dim.withAlpha (0.22f)); g.fillPath (f);
+                        g.setColour (theme::dim.withAlpha (0.6f)); g.strokePath (pin, juce::PathStrokeType (1.0f));
+                    }
+                }
                 Path live; bool any = false;
                 for (int i = 0; i < 256; ++i)
                 {
@@ -1030,7 +1073,7 @@ public:
     }
 private:
     Ed& d; juce::dsp::FFT fft; std::function<void (std::vector<float>&)> source;
-    std::vector<float> data, smooth, now, stat;
+    std::vector<float> data, smooth, now, stat, dataIn = std::vector<float> (1 << 13), inSmooth = std::vector<float> (256, -90.0f);
     juce::Image sonogram; juce::Point<int> hover { -1, -1 };
 public:
     bool curveOnly = false;
@@ -1837,9 +1880,16 @@ public:
     {
         float sum = (float) type();
         for (int k = 0; k < FX_PARAMS; ++k) sum += d.p.rawValue (slotParam (slot, S_P1 + k)) * (float) (k + 2);
-        const bool moving = type() == FX_CHORUS || type() == FX_FLANGER || type() == FX_PHASER || type() == FX_FILTER;
-        if (moving) phase += 0.033f * v (type() == FX_FILTER ? 4 : 0);
-        if (sum != last || moving) { last = sum; repaint(); }
+        const int ty = type();
+        const bool moving = ty == FX_CHORUS || ty == FX_FLANGER || ty == FX_PHASER || ty == FX_FILTER;
+        const bool live = ty == FX_LIMITER || ty == FX_DIMENSION || ty == FX_UTILITY || ty == FX_STEREO;
+        if (moving) phase += 0.033f * v (ty == FX_FILTER ? 4 : 0);
+        if (ty == FX_LIMITER)
+        {
+            const float gr = d.p.engine.slotMeters (slot)[0].load (std::memory_order_relaxed);
+            grHist[(size_t) grPos] = gr; grPos = (grPos + 1) % (int) grHist.size();
+        }
+        if (sum != last || moving || live) { last = sum; repaint(); }
     }
     void paint (Graphics& g) override
     {
@@ -1887,6 +1937,14 @@ public:
                                       if (ft == 4) { const float m = svfMag (0, hz, fc, v (2) * 0.75f); return m * m; }
                                       if (ft == 5) { const float m = svfMag (1, hz, fc, v (2) * 0.75f); return m * m; }
                                       if (ft == 6) return 1.0f + 2.0f * v (2) * svfMag (2, hz, fc, v (2));
+                                      if (ft == 7) { const float w = hz / fc, k = v (2) * 4.1f, aa = 1 - w * w, bb = 2 * w;   // Moog: 1 / ((1 + jw)^4 + k)
+                                                     const float re = aa * aa - bb * bb + k, im = 2 * aa * bb; return (1.0f + k * 0.35f) / std::sqrt (re * re + im * im + 1e-6f); }
+                                      if (ft == 8 || ft == 9) { const float fb = (ft == 9 ? -1.0f : 1.0f) * v (2) * 0.97f, ph = 6.2831853f * hz / fc;
+                                                                const float re = 1 - fb * std::cos (ph), im = fb * std::sin (ph); return (1.0f - std::fabs (fb) * 0.5f) / std::sqrt (re * re + im * im); }
+                                      if (ft == 10) { static const float vw[5][3] = { { 800, 1150, 2900 }, { 350, 2000, 2800 }, { 270, 2140, 2950 }, { 450, 800, 2830 }, { 325, 700, 2530 } };
+                                                      const int a = std::min ((int) v (10), 3); const float mm = v (10) - (float) a; float sum = 0; const float gk[3] = { 1, 0.7f, 0.4f };
+                                                      for (int k = 0; k < 3; ++k) sum += gk[k] * svfMag (2, hz, (vw[a][k] + (vw[a + 1][k] - vw[a][k]) * mm) * std::sqrt (fc / 2500.0f), 0.75f + v (2) * 0.23f);
+                                                      return sum * 0.6f; }
                                       return svfMag (ft, hz, fc, v (2));
                                   };
                                   curve ([&] (float x) { return 0.72f + 20.0f * std::log10 (mag (xHz (x)) + 1e-4f) / 60.0f; }); break; }
@@ -1905,6 +1963,59 @@ public:
             case FX_REVERB:     { const float tau = 0.08f + v (0) * 0.5f; curve ([&] (float x) { return std::exp (-x / tau) * 0.95f; }); break; }
             case FX_SIDECHAIN:  { const float a = v (2) / 600.0f, l = v (3) / 600.0f, de = v (1);
                                   curve ([&] (float x) { const float t = std::fmod (x * 2.0f, 1.0f) * 0.5f; float e = t < a ? t / a : t < a + l ? 1 - (t - a) / l : 0; e = e * e * (3 - 2 * e); return 0.95f * (1 - de * e); }); break; }
+            case FX_RESONATOR:  {
+                                  // Kammspitzen jeder Saite: Grundton und Obertoene, Helligkeit daempft nach oben
+                                  float st[4]; const int n = tk::Resonator::chord ((int) v (2), st);
+                                  static const char* nn[] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "H" };
+                                  for (int k = n - 1; k >= 0; --k)
+                                  {
+                                      const float semis = v (0) + st[k], f0 = 16.3516f * std::pow (2.0f, v (1) + (semis + v (3) * 0.01f) / 12.0f);
+                                      const float fb = std::pow (0.001f, 1.0f / (f0 * v (4))), damp = 0.12f + 0.88f * v (5) * v (5);
+                                      Path q;
+                                      for (int i = 0; i <= 400; ++i)
+                                      {
+                                          const float x = (float) i / 400.0f, hz = xHz (x);
+                                          // Einpol-Tiefpass in der Schleife (wie in der DSP), bei 48 kHz gerechnet
+                                          const float wv = 6.2831853f * hz / 48000.0f, q1 = 1 - damp;
+                                          const float lpm = damp / std::sqrt (1 - 2 * q1 * std::cos (wv) + q1 * q1);
+                                          const float gg = fb * lpm, ph = 6.2831853f * hz / f0;
+                                          const float re = 1 - gg * std::cos (ph), im = gg * std::sin (ph), db = 20.0f * std::log10 (1.0f / std::sqrt (re * re + im * im));
+                                          const float y = b.getBottom() - juce::jlimit (0.0f, 1.0f, 0.1f + db / 46.0f) * b.getHeight();
+                                          if (i == 0) q.startNewSubPath (b.getX(), y); else q.lineTo (b.getX() + x * b.getWidth(), y);
+                                      }
+                                      const auto col = k == 0 ? d.acc : EqGraph::bandColour (k);
+                                      g.setColour (col.withAlpha (0.9f)); g.strokePath (q, juce::PathStrokeType (k == 0 ? 2.0f : 1.4f));
+                                      const int oct = (int) v (1) + (int) std::floor ((v (0) + st[k]) / 12.0f), ni = ((int) (v (0) + st[k])) % 12;
+                                      const float xx = b.getX() + logX (f0) * b.getWidth();
+                                      Rectangle<float> tag (xx - 34, b.getY() + 6 + 20.0f * (float) k, 68, 18);
+                                      g.setColour (theme::well.withAlpha (0.85f)); g.fillRoundedRectangle (tag, 4.0f);
+                                      g.setColour (col); g.setFont (theme::font (12.0f, true));
+                                      g.drawText (String (nn[ni]) + String (oct) + "  " + String ((int) std::round (f0)) + " Hz", tag, juce::Justification::centred, false);
+                                  }
+                                  return; }
+            case FX_LIMITER:    {
+                                  // Wie Pro-L: Gain-Reduktion als Verlauf von oben, Decke als Linie, aktueller Wert gross
+                                  float now = 0, mx = 0;
+                                  const int N = (int) grHist.size();
+                                  Path q; q.startNewSubPath (b.getX(), b.getY());
+                                  for (int i = 0; i < N; ++i)
+                                  {
+                                      const float gr = grHist[(size_t) ((grPos + i) % N)]; mx = juce::jmax (mx, gr); if (i == N - 1) now = gr;
+                                      q.lineTo (b.getX() + b.getWidth() * (float) i / (float) (N - 1), b.getY() + juce::jlimit (0.0f, 1.0f, gr / 12.0f) * b.getHeight());
+                                  }
+                                  q.lineTo (b.getRight(), b.getY()); q.closeSubPath();
+                                  g.setColour (theme::hot.withAlpha (0.35f)); g.fillPath (q);
+                                  g.setColour (theme::hot); g.strokePath (q, juce::PathStrokeType (1.4f));
+                                  g.setColour (theme::line);
+                                  for (int db = 3; db <= 12; db += 3) { const float y = b.getY() + (float) db / 12.0f * b.getHeight(); g.drawHorizontalLine ((int) y, b.getX(), b.getRight());
+                                      g.setColour (theme::dim); g.setFont (theme::font (11.0f)); g.drawText ("-" + String (db) + " dB", Rectangle<float> (b.getX() + 4, y - 14, 50, 13), juce::Justification::centredLeft, false); g.setColour (theme::line); }
+                                  g.setColour (theme::ink); g.setFont (theme::font (34.0f, true));
+                                  g.drawText ((now > 0.05f ? String (-now, 1) : String ("0.0")) + " dB", b.reduced (20).removeFromBottom (44), juce::Justification::bottomRight, false);
+                                  g.setColour (theme::dim); g.setFont (theme::font (13.0f));
+                                  g.drawText (U ("Max ") + (mx > 0.05f ? String (-mx, 1) : String ("0.0")) + U (" dB   Decke ") + String (v (1), 1) + " dB", b.reduced (20).removeFromBottom (74).removeFromTop (20), juce::Justification::bottomRight, false);
+                                  return; }
+            case FX_DIMENSION: case FX_UTILITY: case FX_STEREO:
+                                { paintScope (g, b); return; }
             case FX_COMP:       { curve ([&] (float x) { const float in = -60.0f * (1 - x), ov = in - v (0), o2 = ov > 0 ? v (0) + ov / v (1) : in; return 1.0f + o2 / 60.0f; }); break; }
             default:
                 g.setColour (theme::dim); g.setFont (theme::font (16.0f));
@@ -1922,6 +2033,41 @@ public:
     }
 private:
     Ed& d; int slot; float last = -1, phase = 0; Spectrum* link = nullptr; int grabbed = -1;
+    std::array<float, 240> grHist {}; int grPos = 0;
+    /** Vektorskop aus der Probe: senkrecht Mitte, waagrecht Seite, dazu die Korrelation */
+    void paintScope (Graphics& g, Rectangle<float> b)
+    {
+        auto& pr = d.p.fxProbe; const int w = pr.write.load (std::memory_order_acquire), S = tk::FxProbe::SIZE, N = 2048;
+        auto sq = b.withSizeKeepingCentre (juce::jmin (b.getWidth(), b.getHeight()), juce::jmin (b.getWidth(), b.getHeight())).reduced (10);
+        g.setColour (theme::line);
+        g.drawEllipse (sq, 1.0f); g.drawLine (sq.getCentreX(), sq.getY(), sq.getCentreX(), sq.getBottom(), 1.0f); g.drawLine (sq.getX(), sq.getCentreY(), sq.getRight(), sq.getCentreY(), 1.0f);
+        g.setColour (theme::dim); g.setFont (theme::font (12.0f));
+        g.drawText ("M", Rectangle<float> (sq.getCentreX() - 10, sq.getY() - 2, 20, 14), juce::Justification::centred, false);
+        g.drawText ("L", Rectangle<float> (sq.getX() + sq.getWidth() * 0.14f - 10, sq.getY() + sq.getHeight() * 0.14f - 7, 20, 14), juce::Justification::centred, false);
+        g.drawText ("R", Rectangle<float> (sq.getRight() - sq.getWidth() * 0.14f - 10, sq.getY() + sq.getHeight() * 0.14f - 7, 20, 14), juce::Justification::centred, false);
+        float pk = 1e-4f;
+        for (int i = 0; i < N; ++i) { const int k = (w - N + i + S) % S; pk = juce::jmax (pk, std::fabs (pr.out[(size_t) k].load()) + std::fabs (pr.side[(size_t) k].load())); }
+        const float sc = 0.5f * sq.getWidth() / pk;
+        double lr = 0, ll = 0, rr = 0;
+        g.setColour (d.acc.withAlpha (0.55f));
+        for (int i = 0; i < N; ++i)
+        {
+            const int k = (w - N + i + S) % S; const float m = pr.out[(size_t) k].load(), sd = pr.side[(size_t) k].load();
+            const float l = m + sd, r = m - sd; lr += (double) l * r; ll += (double) l * l; rr += (double) r * r;
+            g.fillRect (sq.getCentreX() - sd * sc - 0.8f, sq.getCentreY() - m * sc - 0.8f, 1.6f, 1.6f);
+        }
+        const float corr = ll * rr > 1e-12 ? (float) (lr / std::sqrt (ll * rr)) : 1.0f;
+        // Korrelation unten: -1 links (Phase kaputt), +1 rechts (mono)
+        auto bar = Rectangle<float> (b.getX() + 20, b.getBottom() - 22, b.getWidth() - 40, 8);
+        g.setColour (theme::well.brighter (0.1f)); g.fillRoundedRectangle (bar, 3.0f);
+        const float x = bar.getX() + (corr * 0.5f + 0.5f) * bar.getWidth();
+        g.setColour (corr < 0 ? theme::hot : d.acc); g.fillRoundedRectangle (juce::jmin (x, bar.getCentreX()), bar.getY(), std::fabs (x - bar.getCentreX()) + 2, bar.getHeight(), 3.0f);
+        g.setColour (theme::ink); g.setFont (theme::font (12.0f, true));
+        g.drawText (U ("Korrelation ") + String (corr, 2), Rectangle<float> (bar.getX(), bar.getY() - 18, bar.getWidth(), 16), juce::Justification::centred, false);
+        g.setColour (theme::dim); g.setFont (theme::font (11.0f));
+        g.drawText ("-1", Rectangle<float> (bar.getX() - 18, bar.getY() - 4, 16, 16), juce::Justification::centred, false);
+        g.drawText ("+1", Rectangle<float> (bar.getRight() + 2, bar.getY() - 4, 16, 16), juce::Justification::centred, false);
+    }
 };
 
 /** Effekte nach Art sortiert, fuer das Auswahlmenue */
@@ -1930,11 +2076,11 @@ static const std::vector<FxCategory>& fxCategories()
 {
     static const std::vector<FxCategory> c {
         { "Verzerrung und Sättigung", { FX_FORGE, FX_DIST, FX_DESTRUCTOR, FX_CLIP, FX_SHAPER, FX_CRUSH, FX_TAPE } },
-        { "Filter und EQ", { FX_FILTER, FX_EQ } },
-        { "Dynamik", { FX_COMP, FX_OTT, FX_TRANSIENT, FX_SIDECHAIN, FX_GATE } },
+        { "Filter und EQ", { FX_FILTER, FX_EQ, FX_RESONATOR } },
+        { "Dynamik", { FX_COMP, FX_OTT, FX_TRANSIENT, FX_LIMITER, FX_SIDECHAIN, FX_GATE } },
         { "Modulation", { FX_CHORUS, FX_FLANGER, FX_PHASER, FX_SHIFT, FX_RING } },
         { "Raum", { FX_DELAY, FX_REVERB, FX_RUMBLE } },
-        { "Stereo", { FX_STEREO } } };
+        { "Stereo und Werkzeug", { FX_STEREO, FX_DIMENSION, FX_UTILITY } } };
     return c;
 }
 static void showFxMenu (juce::Component& target, int current, std::function<void (int)> chosen)
@@ -2432,10 +2578,11 @@ public:
             visualKey = viewKey();
             const FxP* info0 = fxInfo (t);
             const bool drawn = (t == FX_SHAPER || t == FX_SIDECHAIN) && fxReal (info0[6], d.p.rawValue (slotParam (s, S_P1 + 6))) > 0.5f;
-            if (t == FX_EQ || t == FX_FILTER || t == FX_FORGE)
+            if (t == FX_EQ || t == FX_FILTER || t == FX_FORGE || t == FX_RESONATOR)
             {
                 analyzer = std::make_unique<Spectrum> (d, [] (std::vector<float>&) {});
                 analyzer->curveOnly = t != FX_FILTER;
+                analyzer->probeMode = true;
                 addAndMakeVisible (*analyzer);
             }
             if (t == FX_EQ) { eqGraph = std::make_unique<EqGraph> (d, *analyzer, EqAccess::slotEq (d, s)); view = eqGraph.get(); }

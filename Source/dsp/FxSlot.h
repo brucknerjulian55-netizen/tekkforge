@@ -37,6 +37,7 @@ public:
     {
         dlLen = (int) (maxSr * 1.6f) + 8;
         dl[0].assign ((size_t) dlLen, 0.0f); dl[1].assign ((size_t) dlLen, 0.0f);
+        resonator.allocate (maxSr); limiter.allocate (maxSr);
         const float scale = maxSr / 44100.0f;
         for (int c = 0; c < 2; ++c)
         {
@@ -74,6 +75,7 @@ public:
         tFast = tSlow = 0; duckEnv = 0; distEnv = filtEnv = compRms = 0; crushLeft[0] = 0; crushLeft[1] = 1 << 30; svf2[0].reset(); svf2[1].reset(); tapeKey = 1.0e9f; thumpKey = bumpKey = bumpFreq = -1; ringPh = 0; gateNow = 1;
         std::memset (shiftZ, 0, sizeof shiftZ); shiftPh[0] = shiftPh[1] = 0; shiftFb[0] = shiftFb[1] = 0;
         duckTime = 1.0e6f; lastBeat = -1.0e9; lastNotes = -1; sideOver = false;
+        resonator.reset(); limiter.reset(); for (auto& c : ladder) for (auto& z : c) z = 0; for (auto& c : fsv) for (auto& f : c) f.reset(); utilBass[0].reset(); utilBass[1].reset(); dcz[0] = dcz[1] = dcx[0] = dcx[1] = 0;
         phaser.reset(); forge.reset(); eqx.reset(); scPhaseStart = 0; wr = 0; lfo = 0; holdCount = 0; envDb = 0; lastEqKey = 1e30f;
     }
     void setLowcut (float hz) { for (auto& x : hp) x.set (hz, sr); }
@@ -128,6 +130,10 @@ public:
             case FX_RUMBLE:     rumble (L, R, n, p); break;
             case FX_TAPE:       tape (L, R, n, p); break;
             case FX_GATE:       gate (L, R, n, p); break;
+            case FX_RESONATOR:  resonator.process (L, R, n, p, sr); meter[0].store (resonator.peak); break;
+            case FX_LIMITER:    limiter.process (L, R, n, p, sr); meter[0].store (limiter.gr); break;
+            case FX_DIMENSION:  dimension (L, R, n, p); break;
+            case FX_UTILITY:    utility (L, R, n, p); break;
             default: break;
         }
         const float mix = v[S_MIX];
@@ -204,18 +210,93 @@ private:
             filtEnv = lv > filtEnv ? atk * filtEnv + (1 - atk) * lv : rel * filtEnv + (1 - rel) * lv;
             hz *= std::pow (2.0f, p[8] * 4.0f * std::clamp ((20.0f * std::log10 (filtEnv + 1e-6f) + 48.0f) / 48.0f, 0.0f, 1.0f));
         }
-        for (int c = 0; c < 2; ++c) { svf[c].set (hz, p[2], sr); svf2[c].set (hz, t >= 4 && t <= 5 ? p[2] * 0.5f : p[2], sr); }
+        const float out = dbToGain (p[12]);
         for (int c = 0; c < 2; ++c)
         {
             float* x = c ? R : L;
+            const float chz = std::clamp (hz * std::pow (2.0f, (c == 0 ? -0.5f : 0.5f) * p[11] / 12.0f), 20.0f, sr * 0.45f);   // Stereo: Cutoff links/rechts auseinander
+            svf[c].set (chz, p[2], sr); svf2[c].set (chz, t >= 4 && t <= 5 ? p[2] * 0.5f : p[2], sr);
+            if (t == 10)
+            {
+                // Formant: drei Baender eines Vokals, Cutoff verschiebt die Stimme, Vokal blendet A-E-I-O-U
+                static const float vw[5][3] = { { 800, 1150, 2900 }, { 350, 2000, 2800 }, { 270, 2140, 2950 }, { 450, 800, 2830 }, { 325, 700, 2530 } };
+                const int a = std::min ((int) p[10], 3); const float m = p[10] - (float) a, shift = chz / 2500.0f;
+                for (int k = 0; k < 3; ++k) fsv[c][k].set ((vw[a][k] + (vw[a + 1][k] - vw[a][k]) * m) * std::sqrt (shift) , 0.75f + p[2] * 0.23f, sr);
+            }
+            const float lg = 1.0f - std::exp (-2.0f * kPi * chz / sr), lres = p[2] * 4.1f;
+            const float cd = std::clamp (sr / chz, 2.0f, (float) dlLen - 3.0f), cfb = (t == 9 ? -1.0f : 1.0f) * p[2] * 0.97f;
+            int w2 = wr;
             for (int i = 0; i < n; ++i)
             {
                 const float in = p[3] > 0 ? softClip (x[i] * g) : x[i];
-                if (t == 4) x[i] = svf2[c].process (svf[c].process (in, 0), 0);
-                else if (t == 5) x[i] = svf2[c].process (svf[c].process (in, 1), 1);
-                else if (t == 6) { float lo, hi, bd; svf[c].tick (in, lo, hi, bd); x[i] = in + bd * 2.0f * p[2]; }   // Peak: Band anheben, Reso = Menge
-                else x[i] = svf[c].process (in, t);
+                float y;
+                switch (t)
+                {
+                    case 4: y = svf2[c].process (svf[c].process (in, 0), 0); break;
+                    case 5: y = svf2[c].process (svf[c].process (in, 1), 1); break;
+                    case 6: { float lo, hi, bd; svf[c].tick (in, lo, hi, bd); y = in + bd * 2.0f * p[2]; break; }   // Peak: Band anheben, Reso = Menge
+                    case 7:
+                    {
+                        // Ladder wie im Moog: vier Stufen mit tanh, Rueckkopplung vom Ende
+                        auto& z = ladder[c]; float u = std::tanh ((in - lres * z[3]) * 1.2f);
+                        for (int k = 0; k < 4; ++k) { z[k] += lg * (u - std::tanh (z[k])); u = z[k]; }
+                        y = z[3] * (1.0f + lres * 0.35f);
+                        break;
+                    }
+                    case 8: case 9:
+                    {
+                        // Comb: Verzoegerung = eine Periode des Cutoffs, + = Kamm auf den Obertoenen, - = hohler Klang
+                        float pos = (float) w2 - cd; if (pos < 0) pos += (float) dlLen;
+                        const int i0 = (int) pos, i1 = (i0 + 1) % dlLen; const float fr = pos - (float) i0;
+                        const float tap = dl[c][(size_t) i0] + (dl[c][(size_t) i1] - dl[c][(size_t) i0]) * fr;
+                        y = in + tap * cfb;
+                        dl[c][(size_t) w2] = softClip (y);
+                        if (++w2 >= dlLen) w2 = 0;
+                        y *= 1.0f - std::fabs (cfb) * 0.5f;
+                        break;
+                    }
+                    case 10: y = (fsv[c][0].process (in, 2) + fsv[c][1].process (in, 2) * 0.7f + fsv[c][2].process (in, 2) * 0.4f) * 0.6f; break;
+                    default: y = svf[c].process (in, t); break;
+                }
+                x[i] = y * out;
             }
+            if (c == 1 && (t == 8 || t == 9)) wr = w2;
+        }
+    }
+    void dimension (float* L, float* R, int n, const float* p)
+    {
+        // Wie Dimension Expander: vier modulierte kurze Echos, nur als Seitensignal dazu, Bass bleibt in der Mitte
+        const float ms = sr * 0.001f, size = 6.0f + p[0] * 24.0f, amt = p[1] * 0.9f, out = dbToGain (p[5]);
+        setLowcut (p[2]); setTone (p[3]);
+        static const float base[4] = { 1.0f, 1.37f, 0.71f, 1.83f };
+        for (int i = 0; i < n; ++i)
+        {
+            lfo += p[4] / sr; if (lfo >= 1) lfo -= 1;
+            dl[0][(size_t) wr] = L[i]; dl[1][(size_t) wr] = R[i];
+            float t[4];
+            for (int k = 0; k < 4; ++k) t[k] = readDl (k & 1, std::max (1.0f, (size * base[k] + 0.4f * std::sin (2 * kPi * (lfo + 0.25f * (float) k))) * ms));
+            if (++wr >= dlLen) wr = 0;
+            const float wl = t[0] - 0.6f * t[3], wrr = t[1] - 0.6f * t[2];
+            const float side = post[0].lp (hp[0].hp (0.5f * (wl - wrr))) * amt;
+            L[i] = (L[i] + side) * out; R[i] = (R[i] - side) * out;
+        }
+    }
+    void utility (float* L, float* R, int n, const float* p)
+    {
+        const float g = dbToGain (p[0]), pan = p[1], width = p[2];
+        const float gl = std::min (1.0f, 1.0f - pan), gr = std::min (1.0f, 1.0f + pan);
+        const bool monoBass = p[3] > 0.5f, mono = p[7] > 0.5f, dc = p[9] > 0.5f; const int ch = (int) p[8];
+        const float pl = p[5] > 0.5f ? -1.0f : 1.0f, pr = p[6] > 0.5f ? -1.0f : 1.0f;
+        const float bg = std::tan (kPi * std::clamp (p[4], 20.0f, sr * 0.45f) / sr), dcA = 1.0f - 2.0f * kPi * 8.0f / sr;
+        for (int i = 0; i < n; ++i)
+        {
+            float a = L[i], b = R[i];
+            if (ch == 1) b = a; else if (ch == 2) a = b; else if (ch == 3) std::swap (a, b);
+            if (dc) { const float ya = a - dcx[0] + dcA * dcz[0], yb = b - dcx[1] + dcA * dcz[1]; dcx[0] = a; dcx[1] = b; dcz[0] = ya; dcz[1] = yb; a = ya; b = yb; }
+            a *= pl; b *= pr;
+            float m = 0.5f * (a + b), s = 0.5f * (a - b) * (mono ? 0.0f : width);
+            if (monoBass && ! mono) { float lo, hi; utilBass[0].split (s, bg, lo, hi); s = hi; }   // Seite unter der Grenze weg
+            L[i] = (m + s) * gl * g; R[i] = (m - s) * gr * g;
         }
     }
     float readDl (int c, float samples) const
@@ -719,6 +800,11 @@ private:
     Biquad eq[2][3];
     Phaser phaser;
     Forge forge;
+    Resonator resonator;
+    Limiter limiter;
+    float ladder[2][4] {}, dcx[2] {}, dcz[2] {};
+    Svf fsv[2][3];
+    Lr4 utilBass[2];
     ProEq eqx;
     float scPhaseStart = 0;
 };

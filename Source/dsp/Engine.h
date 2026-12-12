@@ -751,5 +751,8 @@ private:
     std::array<Voice, NUM_VOICES> voices;
     std::array<FxSlot, NUM_SLOTS> slots;
     std::array<ProEq, NUM_EQS> eqs;
+public:
+    /** Messwerte eines Slots fuer die Anzeige (nur lesen) */
+    const std::array<std::atomic<float>, 8>& slotMeters (int i) const { return slots[(size_t) std::clamp (i, 0, NUM_SLOTS - 1)].meter; }
 };
 } // namespace tk
