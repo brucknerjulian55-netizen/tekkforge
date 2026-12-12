@@ -361,6 +361,34 @@ inline const std::vector<Patch>& topPatches()
     return p;
 }
 
+/** Kick-Koerper: fertige Startpunkte, vor allem fuer Hardtekk. Setzen auch Pitch-Huellkurve und Laenge. */
+inline const std::vector<Patch>& kickPatches()
+{
+    #define TK_K(t, w, pa, pt, pc, len, cv) {LY_TABLE,t},{LY_WAVE,w},{LY_PAMT,pa},{LY_PTIME,pt},{LY_PCURVE,pc},{LY_LEN,len},{LY_CURVE,cv},{LY_HOLD,0},{LY_ATT,0},{LY_SUS,0},{LY_FTYPE,9},{LY_LOWCUT,20}
+    static const std::vector<Patch> p {
+        { "Minimal Kick",       { TK_K (36, 0.3f, 28, 30, 0.6f, 220, 0.5f), {LY_DRV,0.1f},{LY_DRVTYPE,0} } },
+        { "Minimal Tight",      { TK_K (36, 0.5f, 32, 20, 0.7f, 140, 0.6f), {LY_DRV,0.15f},{LY_DRVTYPE,0} } },
+        { "Minimal Deep",       { TK_K (36, 0.1f, 20, 45, 0.5f, 380, 0.35f), {LY_SUB,0.2f} } },
+        { "Minimal Knack",      { TK_K (37, 0.6f, 36, 18, 0.75f, 180, 0.55f), {LY_DRV,0.25f},{LY_DRVTYPE,4},{LY_H2,0.12f} } },
+        { "Psy Kick",           { TK_K (38, 0.4f, 34, 25, 0.7f, 260, 0.45f), {LY_DRV,0.05f} } },
+        { "Techno Rumble",      { TK_K (37, 0.4f, 26, 35, 0.6f, 320, 0.4f), {LY_DRV,0.35f},{LY_DRVTYPE,3},{LY_FTYPE,1},{LY_CUT,1200},{LY_SUB,0.2f} } },
+        { "Hardtekk Rohling",   { TK_K (39, 0.5f, 36, 40, 0.6f, 350, 0.4f), {LY_DRV,0.35f},{LY_DRVTYPE,3},{LY_PREF,600},{LY_PREAMT,6} } },
+        { "Hardstyle Körper",   { TK_K (40, 0.5f, 36, 55, 0.55f, 450, 0.35f), {LY_DRV,0.5f},{LY_DRVTYPE,0},{LY_DRV2,0.3f},{LY_DRV2TYPE,1},{LY_GLIDE,-2} } },
+        { "Rawstyle Körper",    { TK_K (41, 0.6f, 40, 50, 0.55f, 420, 0.35f), {LY_DRV,0.55f},{LY_DRVTYPE,2},{LY_FTYPE,1},{LY_CUT,5000},{LY_RES,0.2f},{LY_GLIDE,-3} } },
+        { "Gabber",             { TK_K (42, 0.5f, 40, 35, 0.65f, 400, 0.4f), {LY_DRV,0.7f},{LY_DRVTYPE,1},{LY_FTYPE,1},{LY_CUT,6000} } },
+        { "Schranz",            { TK_K (43, 0.5f, 30, 25, 0.7f, 250, 0.5f), {LY_DRV,0.5f},{LY_DRVTYPE,3},{LY_FTYPE,4},{LY_CUT,1800},{LY_RES,0.25f},{LY_LOWCUT,40} } },
+        { "808 Lang",           { TK_K (36, 0.0f, 12, 60, 0.4f, 900, 0.25f), {LY_GLIDE,-1},{LY_DRV,0.08f} } } };
+    #undef TK_K
+    return p;
+}
+/** Kategorien im Menue "Charakter laden" */
+struct PatchGroup { const char* name; const std::vector<Patch>& (*list)(); };
+inline const std::vector<PatchGroup>& patchGroups()
+{
+    static const std::vector<PatchGroup> g { { "Minimal & Kick-Körper", kickPatches }, { "Bass", bassPatches }, { "Klick und Top", topPatches } };
+    return g;
+}
+
 /** Alles, was ein Charakter setzt: erst neutral, dann seine Werte. So bleibt vom vorigen nichts haengen. */
 inline std::vector<std::pair<int, float>> patchValues (const Patch& p)
 {

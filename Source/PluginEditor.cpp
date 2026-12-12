@@ -465,7 +465,8 @@ class PatchBtn : public Ticking
 {
 public:
     PatchBtn (Ed& ed, int layerIndex) : d (ed), l (layerIndex) {}
-    const std::vector<Patch>& list() const { return d.mode == KICK && l == 0 ? topPatches() : bassPatches(); }
+    /** Kategorie, die zur Ebene passt, steht oben */
+    int nativeGroup() const { return d.mode == KICK && l == 0 ? 2 : 1; }
     void paint (Graphics& g) override
     {
         auto r = getLocalBounds().toFloat().reduced (1.0f);
@@ -475,12 +476,21 @@ public:
     }
     void mouseDown (const juce::MouseEvent&) override
     {
-        juce::PopupMenu menu; const auto& p = list();
-        for (int i = 0; i < (int) p.size(); ++i) menu.addItem (i + 1, U (p[(size_t) i].name));
+        juce::PopupMenu menu; const auto& gs = patchGroups();
+        std::vector<int> order { nativeGroup() }; for (int i = 0; i < (int) gs.size(); ++i) if (i != nativeGroup()) order.push_back (i);
+        for (int gi : order)
+        {
+            const auto& p = gs[(size_t) gi].list();
+            menu.addSectionHeader (U (gs[(size_t) gi].name));
+            for (int i = 0; i < (int) p.size(); ++i) menu.addItem (gi * 100 + i + 1, U (p[(size_t) i].name));
+        }
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this), [sp = SafePointer<PatchBtn> (this)] (int r)
         {
             if (sp == nullptr || r <= 0) return;
-            for (const auto& e : patchValues (sp->list()[(size_t) r - 1]))
+            const auto& list = patchGroups()[(size_t) (r / 100)].list();
+            const int idx = r % 100 - 1;
+            if (idx < 0 || idx >= (int) list.size()) return;
+            for (const auto& e : patchValues (list[(size_t) idx]))
             {
                 PRef x { sp->d.p.param (modeParam (sp->d.mode, Y (sp->l, e.first))) };
                 x.begin(); x.setReal (e.second); x.end();

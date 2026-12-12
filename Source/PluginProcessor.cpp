@@ -85,6 +85,15 @@ TekkforgeProcessor::TekkforgeProcessor()
     for (auto& c : ccMap) c.store (-1);
     loadCcMap();
     for (auto* prm : getParameters()) prm->addListener (this);
+    freeSwitch.fn = [this]
+    {
+        for (int i = 0; i < NUM_MODES * NUM_LAYERS; ++i)
+            if (wantEnvelope[(size_t) i].exchange (false))
+            {
+                auto* p = param (modeParam (i / NUM_LAYERS, Y (i % NUM_LAYERS, LY_FREE)));
+                p->beginChangeGesture(); p->setValueNotifyingHost (0.0f); p->endChangeGesture();
+            }
+    };
     undoTrigger.fn = [this] { takeUndo(); };
     engine.fxOrder = fxOrder.data();
     engine.fxCurves = &fxCurves;
@@ -390,6 +399,23 @@ void TekkforgeProcessor::applyQuality (int q)
     if (os[1] != nullptr) { os[1]->reset(); os[2]->reset(); }
     triggerAsyncUpdate();
 }
+void TekkforgeProcessor::parameterValueChanged (int index, float)
+{
+    if (restoring) return;
+    for (int m = 0; m < NUM_MODES; ++m)
+        for (int l = 0; l < NUM_LAYERS; ++l)
+        {
+            const int b = modeParam (m, Y (l, 0));
+            if (index != b + LY_LEN && index != b + LY_SUS) continue;
+            if (rawValue (b + LY_SRC) > 0.5f && rawValue (b + LY_FREE) > 0.5f)
+            {
+                wantEnvelope[(size_t) (m * NUM_LAYERS + l)] = true;
+                freeSwitch.triggerAsyncUpdate();
+            }
+            return;
+        }
+}
+
 void TekkforgeProcessor::handleAsyncUpdate()
 {
     const int q = quality;

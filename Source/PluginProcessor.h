@@ -6,6 +6,8 @@
 class TekkforgeProcessor : public juce::AudioProcessor, private juce::AsyncUpdater, private juce::AudioProcessorParameter::Listener
 {
 public:
+    /** Bei einem Sample mit "Sample Laenge: Ganz" Laenge/Sustain gedreht: auf Huellkurve umschalten */
+    struct FreeSwitch : juce::AsyncUpdater { std::function<void()> fn; void handleAsyncUpdate() override { if (fn) fn(); } } freeSwitch;
     TekkforgeProcessor();
     ~TekkforgeProcessor() override;
 
@@ -153,7 +155,8 @@ public:
 
 private:
     void handleAsyncUpdate() override;
-    void parameterValueChanged (int, float) override {}
+    void parameterValueChanged (int index, float) override;
+    std::array<std::atomic<bool>, tk::NUM_MODES * tk::NUM_LAYERS> wantEnvelope {};
     void parameterGestureChanged (int, bool starting) override { if (! starting) markChanged(); }
     juce::MemoryBlock undoState();
     void loadUndoState (const juce::MemoryBlock&);

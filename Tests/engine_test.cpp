@@ -5,6 +5,8 @@
 #include <fstream>
 #include <memory>
 #include <vector>
+#include <string>
+#include <cmath>
 using namespace tk;
 
 constexpr float SR = 88200;
@@ -313,6 +315,51 @@ int main()
         const auto r = analyzeKick (x, 44100.0f);
         std::printf ("Kick-Analyse: %.0f -> %.1f Hz, %.1f Halbtoene, %.0f ms\n", r.startHz, r.endHz, r.pitchSemis, r.lengthMs);
         check (r.ok && std::fabs (r.endHz - 52.0f) < 1.5f && std::fabs (r.startHz - 500.0f) < 40.0f, "Kick-Analyse findet Start und Tail");
+    }
+
+    // Ueberlappende Noten gleicher Hoehe (in FL laenger gezogen): die neue Note darf nicht abgewuergt werden
+    for (int m : { (int) MELO, (int) KICK })
+    {
+        auto v = defaults(); v[G_MODE] = (float) m; eng->reset();
+        const int n = (int) (SR * 0.9f); std::vector<float> L (n), R (n);
+        const int on2 = (int) (SR * 0.4f), off1 = (int) (SR * 0.45f);
+        eng->noteOn (33, 1.0f, v.data());
+        for (int i = 0; i < n; i += 32)
+        {
+            if (on2 >= i && on2 < i + 32) eng->noteOn (33, 1.0f, v.data());
+            if (off1 >= i && off1 < i + 32) eng->noteOff (33, v.data());
+            eng->process (L.data() + i, R.data() + i, std::min (32, n - i), v.data(), 170.0, -1.0);
+        }
+        double a1 = 0, a2 = 0;
+        for (int i = (int) (SR * 0.05f); i < (int) (SR * 0.3f); ++i) a1 += (double) L[(size_t) i] * L[(size_t) i];
+        for (int i = on2 + (int) (SR * 0.05f); i < on2 + (int) (SR * 0.3f); ++i) a2 += (double) L[(size_t) i] * L[(size_t) i];
+        std::printf ("Ueberlappung Modus %d: zweite Note %.0f %% der ersten\n", m, 100.0 * std::sqrt (a2 / (a1 + 1e-12)));
+        check (std::sqrt (a2 / (a1 + 1e-12)) > 0.9, "Ueberlappende Noten klingen voll");
+    }
+
+    // Kick-Koerper: jeder Charakter klingt, bleibt im Wertebereich, Minimal ist fast reiner Sinus
+    {
+        const auto& t = params();
+        for (const auto& pt : kickPatches())
+        {
+            auto v = defaults(); v[G_MODE] = KICK; v[G_LIMIT] = 0;
+            v[(size_t) modeParam (KICK, Y (0, LY_MUTE))] = 1;        // Klick-Ebene aus, nur der Koerper
+            v[(size_t) modeParam (KICK, Y (2, LY_MUTE))] = 1;
+            bool inRange = true;
+            for (const auto& e : patchValues (pt))
+            {
+                const int i = modeParam (KICK, Y (1, e.first)); v[(size_t) i] = e.second;
+                if (e.second < t[(size_t) i].min - 1e-4f || e.second > t[(size_t) i].max + 1e-4f) { inRange = false; std::printf ("  %s: Regler %d ausserhalb\n", pt.name, e.first); }
+            }
+            v[(size_t) modeParam (KICK, Y (1, LY_MUTE))] = 0;
+            eng->reset(); std::vector<float> L, R; render (*eng, v, 33, 1.2f, 1.0f, L, R);
+            bool fin = true; for (float x : L) fin = fin && std::isfinite (x);
+            const float pk = peak (L, 0, 1.2f);
+            const double f0 = tone (L, 55.0f, 0.12f, 0.17f), h2 = tone (L, 110.0f, 0.12f, 0.17f), h3 = tone (L, 165.0f, 0.12f, 0.17f);
+            std::printf ("Kick %-18s Spitze %.2f  Laenge %4.0f ms  Obertoene 2/3: %.0f %% / %.0f %%\n", pt.name, pk, lastSound (L), 100 * h2 / (f0 + 1e-9), 100 * h3 / (f0 + 1e-9));
+            check (inRange && fin && pk > 0.05f && pk < 4.0f, "Kick-Charakter klingt");
+            if (std::string (pt.name) == "Minimal Kick") check (h2 / (f0 + 1e-9) < 0.15 && h3 / (f0 + 1e-9) < 0.15, "Minimal ist sauber");
+        }
     }
 
     // Neue Effekte aus 2.0 direkt am FxSlot pruefen

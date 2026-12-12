@@ -128,6 +128,20 @@ int main()
         CHECK (std::fabs (p.param (modeParam (KICK, Y (1, LY_CUT)))->getValue() - keep) < 1e-6f, "gesperrte Ebene bleibt");
     }
 
+    // Eigenes Sample mit "Sample Laenge: Ganz": Laenge drehen schaltet auf Huellkurve
+    {
+        p.resetToDefaults();
+        const auto setR = [&] (int i, float v) { auto* q = p.param (i); q->setValueNotifyingHost (q->convertTo0to1 (v)); };
+        const int b = modeParam (KICK, Y (1, 0));
+        setR (b + LY_SRC, 1); setR (b + LY_FREE, 1);
+        p.freeSwitch.handleUpdateNowIfNeeded();
+        const bool before = p.rawValue (b + LY_FREE) > 0.5f;
+        setR (b + LY_LEN, 300);
+        p.freeSwitch.handleUpdateNowIfNeeded();
+        std::printf ("Sample-Laenge vorher %s, nach Laenge drehen %s\n", before ? "Ganz" : "Huellkurve", p.rawValue (b + LY_FREE) > 0.5f ? "Ganz" : "Huellkurve");
+        CHECK (before && p.rawValue (b + LY_FREE) < 0.5f, "Laenge drehen schaltet Sample auf Huellkurve");
+    }
+
     // Werks-Presets der Effekte: jeder Wert gueltig und kommt an
     {
         p.resetToDefaults(); int count = 0; bool ok = true;

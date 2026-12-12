@@ -361,7 +361,8 @@ private:
                     const float fr = (float) (y.smpPos - (double) a);
                     const float sl = s->l[(size_t) a] + (s->l[(size_t) b] - s->l[(size_t) a]) * fr;
                     const float sr2 = s->r.empty() ? sl : s->r[(size_t) a] + (s->r[(size_t) b] - s->r[(size_t) a]) * fr;
-                    const float g = freeLen ? y.relSmp : env;
+                    // "Ganz": Sample laeuft bis zu seinem Ende, Attack und Release wirken trotzdem
+                    const float g = freeLen ? y.relSmp * (q[LY_ATT] > 0.001f && q[LY_ATT] < 0.5f && tf < tA ? tf / tA : 1.0f) : env;
                     l = sl * g; r = sr2 * g;
                     y.smpPos += smpBase * (smpMode == 2 ? (double) bend : 1.0);
                     if (y.smpPos >= (double) smpLen)
@@ -572,7 +573,7 @@ public:
         for (auto& x : slots) x.reset();
         for (auto& x : eqs) x.reset();
         global.clear();
-        held = 0;
+        held = 0; std::fill (std::begin (down), std::end (down), 0);
     }
 
     void noteOn (int note, float vel, const float* values)
@@ -581,6 +582,9 @@ public:
         const float* p = values + modeParam (mode, 0);
         if (mode != lastMode) { lastMode = mode; for (auto& v : voices) if (v.active) v.steal(); }
         if (modeIsMono (mode)) for (auto& v : voices) if (v.active) v.steal();
+        // Gleiche Taste nochmal angeschlagen (ueberlappende Noten): alte Stimme weich ausblenden statt doppelt zu spielen
+        else for (auto& v : voices) if (v.active && v.playedNote == note) v.steal();
+        if (note >= 0 && note < 128) ++down[note];
 
         int iv[5];
         const int count = modeIsMono (mode) ? (iv[0] = 0, 1) : chordIntervals ((int) p[M_CHORD], iv);
@@ -601,12 +605,18 @@ public:
     void noteOff (int note, const float*)
     {
         if (held > 0 && --held == 0) global.noteOff();
+        // Ueberlappende Noten gleicher Hoehe: das Note-Off der alten Note darf die neue nicht abwuergen
+        if (note >= 0 && note < 128)
+        {
+            if (down[note] > 0) --down[note];
+            if (down[note] > 0) return;
+        }
         for (auto& v : voices) if (v.active && v.playedNote == note) v.release();
     }
     void allNotesOff()
     {
         for (auto& v : voices) if (v.active) v.steal();
-        held = 0; global.noteOff();
+        held = 0; global.noteOff(); std::fill (std::begin (down), std::end (down), 0);
     }
 
     /** Schreibt n Samples. values = reale Parameterwerte. bpm/ppq vom Host (ppq < 0 = kein Transport). */
@@ -742,7 +752,7 @@ private:
 
     float sr = 44100, gainNow = 1;
     float cur[NUM_PARAMS] {};
-    int lastMode = -1, held = 0;
+    int lastMode = -1, held = 0; int down[128] {};   // wie oft jede Taste gerade gedrueckt ist (ueberlappende Noten)
     ModState global;
     FxContext fxCtx;
     double freePpq = 0;

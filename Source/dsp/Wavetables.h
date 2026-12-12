@@ -41,7 +41,7 @@ inline void wtFft (std::vector<std::complex<float>>& a, bool inverse)
 
 struct WaveInfo { const char* name; const char* group; };
 enum { WT_NOISE_INDEX = 35 };
-constexpr int NUM_TABLES = 36, WT_SIZE = 1024, WT_FRAMES = 16, WT_MIPS = 8;
+constexpr int NUM_TABLES = 44, WT_SIZE = 1024, WT_FRAMES = 16, WT_MIPS = 8;
 
 inline const WaveInfo* waveInfos()
 {
@@ -53,7 +53,10 @@ inline const WaveInfo* waveInfos()
         { "Orgel", "Harmonisch" }, { "Ungerade", "Harmonisch" }, { "Gerade", "Harmonisch" }, { "Glocke", "Harmonisch" }, { "Obertöne", "Harmonisch" },
         { "Bit", "Digital" }, { "Sync", "Digital" }, { "PWM Doppel", "Digital" }, { "Chip", "Digital" }, { "Treppe", "Digital" },
         { "Vokal A bis E", "Vokal" }, { "Vokal O bis U", "Vokal" }, { "Talking", "Vokal" }, { "Choir", "Vokal" }, { "Formant Bass", "Vokal" },
-        { "Rauschen", "Rauschen" } };
+        { "Rauschen", "Rauschen" },
+        // Kick-Koerper: Startpunkte fuer Kicks, von fast reinem Sinus (Minimal) bis hart (Gabber). Position = wie stark.
+        { "Minimal", "Kick-Körper" }, { "Minimal Druck", "Kick-Körper" }, { "Psy", "Kick-Körper" }, { "Hardtekk Bauch", "Kick-Körper" },
+        { "Hardstyle", "Kick-Körper" }, { "Rawstyle", "Kick-Körper" }, { "Gabber", "Kick-Körper" }, { "Industrial", "Kick-Körper" } };
     return w;
 }
 inline std::vector<std::string> waveNames()
@@ -117,6 +120,14 @@ inline float waveFormula (int t, float x, float m)
         case 32: return vowel (40 + 60 * std::fabs (std::sin (pi * m * 2)), 90 + 200 * m, 260);
         case 33: return vowel (60, 95, 260) + 0.4f * vowel (55 + 15 * m, 130 + 30 * m, 280);
         case 34: return std::tanh (1.5f * (vowel (35 + 40 * m, 80 + 100 * m, 210) * 0.6f + 0.8f * s (1)));
+        case 36: return s (1) + 0.06f * m * s (2);                                                   // Minimal: fast reiner Sinus
+        case 37: return std::tanh ((1.2f + 2.5f * m) * (s (1) + 0.1f * s (2)));                       // Minimal Druck: leicht gesaettigt
+        case 38: return s (1) + 0.04f * s (2) + 0.02f * m * s (3);                                    // Psy: sauber, minimaler Glanz
+        case 39: return std::tanh ((1.5f + 4.0f * m) * (s (1) + 0.25f + 0.18f * s (2)));              // Hardtekk Bauch: ungleich, gerade Obertoene
+        case 40: return std::tanh ((2.0f + 8.0f * m) * (s (1) + 0.22f * s (3)));                      // Hardstyle: dicht, ungerade Obertoene
+        case 41: return std::sin ((1.2f + 3.5f * m) * pi * 0.5f * (s (1) + 0.15f * s (2)));            // Rawstyle: gefaltet
+        case 42: return std::clamp ((2.0f + 12.0f * m) * (s (1) + 0.08f), -1.0f, 1.0f);               // Gabber: hart geclippt
+        case 43: return std::tanh ((3.0f + 6.0f * m) * (s (1) + 0.2f * s (2) + 0.35f * m * s (5)));   // Industrial: Schranz-Kante
         default: return 0;
     }
 }
