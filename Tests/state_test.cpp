@@ -152,7 +152,13 @@ int main()
         setFx (eq, 0, 1); setFx (eq, 3, -6); setFx (eq, 5, 1); setFx (eq, 7, 400); setFx (eq, 8, 5); setFx (eq, 9, 2);
         te->selectedSlot = eq; te->fxBand = 1; shot ("fx_eq", 2);
         te->selectedSlot = fo; te->fxBand = 0; shot ("fx_forge", 2);
+        setFx (sh, 1, 9); te->selectedSlot = sh; shot ("fx_shaper_kurve", 2);
         setFx (sh, 6, 1); te->selectedSlot = sh; shot ("fx_shaper", 2);
+        {
+            const int ds = (int) p.fxChain (0)[0]; setFx (ds, 1, 12); setFx (ds, 0, 18); setFx (ds, 8, 1); te->selectedSlot = ds; shot ("fx_dist", 2);
+            const int cl = p.addFx (0, FX_CLIP); setFx (cl, 0, 12); setFx (cl, 7, 3); te->selectedSlot = cl; shot ("fx_clip", 2);
+            const int de = p.addFx (0, FX_DESTRUCTOR); setFx (de, 6, 1); te->selectedSlot = de; shot ("fx_destructor", 2);
+        }
         setFx (sc, 6, 1); te->selectedSlot = sc; shot ("fx_sidechain", 2);
         setP (eqParam (0, 0, E_ON), 1); setP (eqParam (0, 1, E_ON), 1); setP (eqParam (0, 1, E_GAIN), 8);
         te->eqScope = 0; te->eqBand = 1; shot ("eq_page", 6);

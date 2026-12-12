@@ -188,8 +188,35 @@ inline float forgeSat (float x, int t)
 struct Forge
 {
     Lr4 xo[2][4], comp[2][6];
-    float env[FORGE_BANDS] {}, dc[2] {};
-    void reset() { for (auto& c : xo) for (auto& x : c) x.reset(); for (auto& c : comp) for (auto& x : c) x.reset(); for (auto& e : env) e = 0; dc[0] = dc[1] = 0; }
+    float env[FORGE_BANDS] {}, dc[2] {}, fastE[FORGE_BANDS] {}, slowE[FORGE_BANDS] {}, bandPeak[FORGE_BANDS] {};
+    float inPow = 0, outPow = 0, agGain = 1;
+    float lcKey[FORGE_BANDS][3] {}, lcVal[FORGE_BANDS] {};
+    /** Gemessener Angleich: ein Sinus mit typischem Kick-Pegel geht durch Kennlinie und Mix; Ergebnis = Faktor fuer gleiche Lautheit.
+        Wird nur neu gerechnet, wenn sich Art, Drive oder Mix des Bands aendern. */
+    float loudnessComp (int k, int type, float drive, float mix)
+    {
+        if (lcKey[k][0] == (float) type && lcKey[k][1] == drive && lcKey[k][2] == mix && lcVal[k] > 0) return lcVal[k];
+        lcKey[k][0] = (float) type; lcKey[k][1] = drive; lcKey[k][2] = mix;
+        const float dg = dbToGain (drive); double pi = 0, po = 0;
+        for (int amp = 0; amp < 3; ++amp)
+        {
+            const float a = 0.25f + 0.25f * (float) amp;          // mehrere Pegel, damit leise und laute Stellen beide passen
+            for (int i = 0; i < 256; ++i)
+            {
+                const float x = a * std::sin (6.2831853f * (float) i / 256.0f), y = forgeSat (x * dg, type), o = x + (y - x) * mix;
+                pi += (double) x * x; po += (double) o * o;
+            }
+        }
+        lcVal[k] = po > 1e-12 ? (float) std::clamp (std::sqrt (pi / po), 0.05, 4.0) : 1.0f;
+        return lcVal[k];
+    }
+    void reset()
+    {
+        for (auto& c : xo) for (auto& x : c) x.reset(); for (auto& c : comp) for (auto& x : c) x.reset();
+        for (int k = 0; k < FORGE_BANDS; ++k) env[k] = fastE[k] = slowE[k] = bandPeak[k] = 0;
+        dc[0] = dc[1] = 0; inPow = outPow = 0; agGain = 1;
+        for (int k = 0; k < FORGE_BANDS; ++k) lcVal[k] = 0;
+    }
     void process (float* L, float* R, int n, const float* p, float sr)
     {
         const int bands = std::clamp ((int) p[0], 1, FORGE_BANDS), cuts = bands - 1;
@@ -198,13 +225,18 @@ struct Forge
         std::sort (f, f + cuts);
         float g[4];
         for (int i = 0; i < cuts; ++i) g[i] = std::tan (kPi * std::clamp (f[i], 20.0f, sr * 0.45f) / sr);
-        const bool autoGain = p[5] > 0.5f; const float out = dbToGain (p[6]);
+        const bool autoGain = p[5] > 0.5f, measured = autoGain && p[33] > 0.5f; const float out = dbToGain (p[6]);
+        // Punch: Anschlaege (schnelle Huellkurve ueber der langsamen) laufen am Drive vorbei, so bleibt der Druck der Kick
+        const float punch = p[32];
+        const float fA = std::exp (-1.0f / (0.0008f * sr)), fR = std::exp (-1.0f / (0.02f * sr));
+        const float sA = std::exp (-1.0f / (0.012f * sr)), sR = std::exp (-1.0f / (0.12f * sr));
         const float atk = std::exp (-1.0f / (0.005f * sr)), rel = std::exp (-1.0f / (0.08f * sr)), dcA = 1.0f - std::exp (-2.0f * kPi * 8.0f / sr);
         struct B { int type; float drive, dyn, mix, lvl; } b[FORGE_BANDS];
         for (int k = 0; k < bands; ++k)
         {
             const float* q = p + FORGE_GLOBALS + k * FORGE_STRIDE;
-            b[k] = { (int) q[0], q[1], q[2], q[3], dbToGain (q[4]) * (autoGain && (int) q[0] != 0 ? dbToGain (-q[1] * 0.55f) : 1.0f) };
+            b[k] = { (int) q[0], q[1], q[2], q[3], dbToGain (q[4]) * (autoGain && ! measured && (int) q[0] != 0 ? dbToGain (-q[1] * 0.55f) : 1.0f) };
+            if (measured && (int) q[0] != 0) b[k].lvl *= loudnessComp (k, (int) q[0], q[1], q[3]);
         }
         for (int i = 0; i < n; ++i)
         {
@@ -219,7 +251,7 @@ struct Forge
                 for (int k = 0; k < cuts; ++k)
                     for (int j = k + 1; j < cuts; ++j) part[c][k] = comp[c][ci++ % 6].allpass (part[c][k], g[j]);
             }
-            float sumL = 0, sumR = 0;
+            float sumL = 0, sumR = 0, subL = 0, subR = 0, subInL = 0, subInR = 0;
             for (int k = 0; k < bands; ++k)
             {
                 const float lv = std::max (std::fabs (part[0][k]), std::fabs (part[1][k]));
@@ -227,15 +259,28 @@ struct Forge
                 float dDb = b[k].drive;
                 if (b[k].dyn != 0) dDb += b[k].dyn * 18.0f * std::clamp ((20.0f * std::log10 (env[k] + 1e-6f) + 36.0f) / 36.0f, 0.0f, 1.0f);
                 const float dg = dbToGain (std::max (dDb, -24.0f));
+                float tr = 0;
+                if (punch > 0)
+                {
+                    fastE[k] = lv > fastE[k] ? fA * fastE[k] + (1 - fA) * lv : fR * fastE[k] + (1 - fR) * lv;
+                    slowE[k] = lv > slowE[k] ? sA * slowE[k] + (1 - sA) * lv : sR * slowE[k] + (1 - sR) * lv;
+                    tr = punch * std::clamp ((fastE[k] - slowE[k]) / (fastE[k] + 1e-6f) * 2.0f, 0.0f, 1.0f);
+                }
                 for (int c = 0; c < 2; ++c)
                 {
-                    const float x = part[c][k], y = forgeSat (x * dg, b[k].type);
+                    const float x = part[c][k];
+                    float y = forgeSat (x * dg, b[k].type);
+                    if (tr > 0) y += (x * std::min (dg, 2.0f) - y) * tr;      // im Anschlag fast sauber, mit etwas Gain, damit er vorne bleibt
                     const float o = (x + (y - x) * b[k].mix) * b[k].lvl;
-                    (c ? sumR : sumL) += o;
+                    if (k == 0 && cuts > 0 && b[k].type == 0) { (c ? subR : subL) += o; (c ? subInR : subInL) += x; }   // sauberer Sub: bleibt aussen vor
+                    else (c ? sumR : sumL) += o;
+                    bandPeak[k] = std::max (bandPeak[k] * 0.99995f, std::fabs (o));
                 }
             }
             dc[0] += dcA * (sumL - dc[0]); dc[1] += dcA * (sumR - dc[1]);
-            L[i] = (sumL - dc[0]) * out; R[i] = (sumR - dc[1]) * out;
+            float oL = sumL - dc[0], oR = sumR - dc[1];
+            oL += subL; oR += subR;
+            L[i] = oL * out; R[i] = oR * out;
         }
     }
 };

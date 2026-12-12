@@ -1858,9 +1858,28 @@ public:
         if (link == nullptr) { g.setColour (theme::line); g.drawHorizontalLine ((int) b.getCentreY(), b.getX(), b.getRight()); }
         switch (t)
         {
-            case FX_DIST:       { const float gn = dbToGain (v (0)); curve ([&] (float x) { return 0.5f + 0.46f * shape ((x * 2 - 1) * gn, (int) v (1), v (3)); }); break; }
-            case FX_DESTRUCTOR: { const float gn = dbToGain (v (0)), fo = v (1); curve ([&] (float x) { const float i = (x * 2 - 1) * gn, s = softClip (i); return 0.5f + 0.46f * (s + fo * (std::sin (i * 2.2f) - s)); }); break; }
-            case FX_CLIP:       { const float gn = dbToGain (v (0)), ce = dbToGain (v (1)), s = v (2); curve ([&] (float x) { const float i = (x * 2 - 1) * gn / ce; return 0.5f + 0.46f * ce * (juce::jlimit (-1.0f, 1.0f, i) * (1 - s) + softClip (i) * s); }); break; }
+            case FX_DIST:       { const float gn = dbToGain (v (0)); const int ty = (int) v (1); const float base = FxSlot::distShape (v (3) * 0.3f, ty, v (3));
+                                  curve ([&] (float x) { return 0.5f + 0.46f * (FxSlot::distShape ((x * 2 - 1) * gn + v (3) * 0.3f, ty, v (3)) - base); }); break; }
+            case FX_SHAPER:     { const float gn = dbToGain (v (1)), bias = v (2) * 0.5f; const int ty = (int) v (0);
+                                  if (v (6) > 0.5f) { g.setColour (theme::dim); g.setFont (theme::font (14.0f)); g.drawText (U ("Gezeichnete Kurve: unten bearbeiten"), b, juce::Justification::centred, false); return; }
+                                  // Eingang waagrecht, Ausgang senkrecht, mit Gitter wie bei Kilohearts Shaper
+                                  g.setColour (theme::line.withAlpha (0.5f));
+                                  for (int i = 1; i < 4; ++i) { g.drawVerticalLine ((int) (b.getX() + b.getWidth() * i / 4.0f), b.getY(), b.getBottom()); g.drawHorizontalLine ((int) (b.getY() + b.getHeight() * i / 4.0f), b.getX(), b.getRight()); }
+                                  g.setColour (theme::dim.withAlpha (0.4f)); g.drawLine (b.getX(), b.getBottom(), b.getRight(), b.getY(), 1.0f);
+                                  curve ([&] (float x) { return 0.5f + 0.46f * FxSlot::shaperCurve ((x * 2 - 1) * gn + bias, ty); }); break; }
+            case FX_DESTRUCTOR: { const float gn = dbToGain (v (0) + (v (7) > 0.5f ? 20.0f : 0.0f)), fo = v (1); const int ch = (int) v (6);
+                                  const auto chr = [ch] (float x) { switch (ch) { case 1: return shape (x, 4); case 2: return x > 0 ? softClip (x * 1.5f) : softClip (x * 0.8f) * 0.9f;
+                                      case 3: return softClip (x + 0.12f * x * x); case 4: return x >= 0 ? 1.0f - std::exp (-x * 1.6f) : -0.25f * (1.0f - std::exp (x * 1.6f)); default: return softClip (x); } };
+                                  curve ([&] (float x) { const float i = (x * 2 - 1) * gn, s = chr (i); return 0.5f + 0.46f * (s + fo * (std::sin (i * 2.2f) - s)); }); break; }
+            case FX_CLIP:       { const float gn = dbToGain (v (0)), ce = dbToGain (v (1)), s = v (2); const int art = (int) v (7);
+                                  // Clip-Grenze als Linie, wie bei StandardCLIP
+                                  g.setColour (juce::Colours::red.withAlpha (0.35f));
+                                  for (float yy : { 0.5f + 0.46f * ce, 0.5f - 0.46f * ce }) g.drawHorizontalLine ((int) (b.getBottom() - yy * b.getHeight()), b.getX(), b.getRight());
+                                  curve ([&] (float x) { const float i = (x * 2 - 1) * gn / ce; float y;
+                                      switch (art) { case 1: y = softClip (i * (1.0f + s)); break; case 2: y = std::tanh (i * 1.1f + 0.08f * i * i); break;
+                                          case 3: { const float h = juce::jlimit (-1.0f, 1.0f, i); y = h + 0.12f * std::sin (juce::jlimit (-3.0f, 3.0f, i - h) * 3.0f); break; }
+                                          default: y = juce::jlimit (-1.0f, 1.0f, i) * (1 - s) + softClip (i) * s; }
+                                      return 0.5f + 0.46f * ce * y; }); break; }
             case FX_CRUSH:      { const float st = std::pow (2.0f, v (0) - 1); curve ([&] (float x) { return 0.5f + 0.46f * std::round ((x * 2 - 1) * st) / st; }); break; }
             case FX_FILTER:     { const float fc = v (1) * std::pow (2.0f, std::sin (phase * 6.283f) * v (5) * 3.0f); const int ft = (int) v (0);
                                   const auto mag = [&] (float hz) -> float
@@ -2211,6 +2230,96 @@ private:
     Ed& d; int slot, playing = -1, first = -1; bool dragged = false;
 };
 
+/** Effekt-Browser: Kategorien links, Karten rechts. Klick fuegt hinzu (oder ersetzt), Ziehen setzt an eine Stelle der Kette. */
+class FxBrowser : public juce::Component
+{
+public:
+    FxBrowser (Ed& ed, int currentType, std::function<void (int)> pick) : d (ed), current (currentType), onPick (std::move (pick))
+    {
+        close.setButtonText (U ("Schließen")); close.onClick = [this] { if (onClose) onClose(); };
+        close.setColour (juce::TextButton::buttonColourId, theme::well); close.setColour (juce::TextButton::textColourOffId, theme::ink); close.setColour (juce::ComboBox::outlineColourId, theme::line);
+        addAndMakeVisible (close);
+    }
+    std::function<void()> onClose;
+    static Colour catColour (int c) { static const juce::uint32 k[6] = { 0xffff6a3d, 0xff3fd6c8, 0xffffc94a, 0xffb58cff, 0xff4aa3ff, 0xff7be36a }; return Colour (k[juce::jlimit (0, 5, c)]); }
+    std::vector<int> types() const
+    {
+        std::vector<int> v;
+        const auto& cats = fxCategories();
+        for (int c = 0; c < (int) cats.size(); ++c) if (cat < 0 || cat == c) for (int t : cats[(size_t) c].types) v.push_back (t);
+        return v;
+    }
+    int catOf (int t) const { const auto& cats = fxCategories(); for (int c = 0; c < (int) cats.size(); ++c) for (int x : cats[(size_t) c].types) if (x == t) return c; return 0; }
+    Rectangle<int> catRow (int i) const { return { 12, 56 + i * 34, 170, 30 }; }
+    Rectangle<int> card (int i) const
+    {
+        const int x0 = 196, w = (getWidth() - x0 - 12) / 3, h = 92;
+        return Rectangle<int> (x0 + (i % 3) * w, 56 + (i / 3) * (h + 8), w - 8, h);
+    }
+    void resized() override { close.setBounds (getWidth() - 112, 10, 100, 30); }
+    void paint (Graphics& g) override
+    {
+        auto b = getLocalBounds().toFloat();
+        g.setColour (theme::plate.withAlpha (0.97f)); g.fillRoundedRectangle (b, 10.0f);
+        g.setColour (theme::line); g.drawRoundedRectangle (b.reduced (0.5f), 10.0f, 1.0f);
+        g.setColour (theme::ink); g.setFont (theme::font (19.0f, true));
+        g.drawText (U ("Effekt-Browser"), 16, 10, 400, 30, juce::Justification::centredLeft, false);
+        g.setColour (theme::dim); g.setFont (theme::font (12.5f));
+        g.drawText (U ("Klick = hinzufügen. Karte in die Kette links ziehen = an diese Stelle setzen."), 220, 10, getWidth() - 360, 30, juce::Justification::centredLeft, false);
+        const auto& cats = fxCategories();
+        for (int i = -1; i < (int) cats.size(); ++i)
+        {
+            auto r = catRow (i + 1).toFloat(); const bool sel = cat == i;
+            if (sel) { g.setColour ((i < 0 ? d.acc : catColour (i)).withAlpha (0.25f)); g.fillRoundedRectangle (r, 6.0f); }
+            if (i >= 0) { g.setColour (catColour (i)); g.fillRoundedRectangle (r.getX() + 6, r.getCentreY() - 5, 10, 10, 3.0f); }
+            g.setColour (sel ? theme::ink : theme::dim); g.setFont (theme::font (14.0f, sel));
+            g.drawText (i < 0 ? U ("Alle") : U (cats[(size_t) i].name), r.withTrimmedLeft (24), juce::Justification::centredLeft, false);
+        }
+        const auto v = types();
+        for (int i = 0; i < (int) v.size(); ++i)
+        {
+            const int t = v[(size_t) i]; auto r = card (i).toFloat(); const Colour cc = catColour (catOf (t));
+            const bool cur = t == current, over = i == hot;
+            g.setGradientFill (juce::ColourGradient (theme::plateHi.withAlpha (over ? 0.95f : 0.7f), 0, r.getY(), theme::well.withAlpha (0.9f), 0, r.getBottom(), false));
+            g.fillRoundedRectangle (r, 8.0f);
+            g.setColour (cur ? cc : cc.withAlpha (over ? 0.8f : 0.35f)); g.drawRoundedRectangle (r.reduced (0.5f), 8.0f, cur ? 2.0f : 1.0f);
+            g.setColour (cc); g.fillRoundedRectangle (r.getX() + 10, r.getY() + 12, 4, 20, 2.0f);
+            g.setColour (theme::ink); g.setFont (theme::font (16.0f, true));
+            g.drawText (U (fxNames()[(size_t) t]), r.withTrimmedLeft (22).withHeight (44), juce::Justification::centredLeft, false);
+            g.setColour (cc); g.setFont (theme::font (11.5f, true));
+            g.drawText (U (fxRef (t)), r.withTrimmedRight (10).withHeight (44), juce::Justification::centredRight, false);
+            g.setColour (theme::dim); g.setFont (theme::font (12.0f));
+            g.drawFittedText (U (fxHint (t)), r.reduced (12, 0).withTrimmedTop (40).toNearestInt(), juce::Justification::topLeft, 3);
+        }
+    }
+    int cardAt (juce::Point<int> p) const { const auto v = types(); for (int i = 0; i < (int) v.size(); ++i) if (card (i).contains (p)) return i; return -1; }
+    void mouseMove (const juce::MouseEvent& e) override { const int h = cardAt (e.getPosition()); if (h != hot) { hot = h; repaint(); } }
+    void mouseExit (const juce::MouseEvent&) override { hot = -1; repaint(); }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        for (int i = -1; i < (int) fxCategories().size(); ++i) if (catRow (i + 1).contains (e.getPosition())) { cat = i; hot = -1; repaint(); return; }
+        downCard = cardAt (e.getPosition()); dragged = false;
+    }
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (downCard < 0 || dragged || e.getDistanceFromDragStart() < 6) return;
+        if (auto* c = juce::DragAndDropContainer::findParentDragContainerFor (this))
+        {
+            dragged = true;
+            const int t = types()[(size_t) downCard];
+            c->startDragging ("tkadd:" + String (t), this, juce::ScaledImage (createComponentSnapshot (card (downCard))), true);
+        }
+    }
+    void mouseUp (const juce::MouseEvent& e)override
+    {
+        if (! dragged && downCard >= 0 && cardAt (e.getPosition()) == downCard) onPick (types()[(size_t) downCard]);
+        downCard = -1;
+    }
+private:
+    Ed& d; int current, cat = -1, hot = -1, downCard = -1; bool dragged = false;
+    std::function<void (int)> onPick; juce::TextButton close;
+};
+
 class FxPage;
 /** Eine Zeile der Kette: Klick waehlt, Ziehen sortiert, Punkt rechts schaltet, x entfernt. */
 class FxChainRow : public Ticking
@@ -2235,7 +2344,7 @@ private:
     Ed& d; FxPage& page; float last = -1; bool dragging = false;
 };
 
-class FxPage : public Ticking
+class FxPage : public Ticking, public juce::DragAndDropTarget
 {
 public:
     explicit FxPage (Ed& ed) : d (ed)
@@ -2263,7 +2372,7 @@ public:
         addBtn.setButtonText (full ? U ("Kette ist voll") : U ("+  Effekt hinzufügen"));
         addBtn.setEnabled (! full);
         styleBtn (addBtn, true);
-        addBtn.onClick = [this] { showFxMenu (addBtn, -1, [this] (int t) { const int s = d.p.addFx (scope, t); if (s >= 0) d.e.selectedSlot = s; d.e.requestRebuild(); }); };
+        addBtn.onClick = [this] { d.e.fxBrowser = true; d.e.fxBrowserReplace = -1; d.e.requestRebuild(); };
         addAndMakeVisible (addBtn);
         for (auto* b : { &chainSave, &chainLoad }) { styleBtn (*b, false); addAndMakeVisible (*b); }
         chainSave.setButtonText (U ("Kette speichern")); chainLoad.setButtonText (U ("Kette laden"));
@@ -2309,7 +2418,7 @@ public:
             const int t = (int) d.p.rawValue (slotParam (s, S_TYPE));
             typeBtn.setButtonText (U (fxNames()[(size_t) t]) + U ("  ▾"));
             styleBtn (typeBtn, false);
-            typeBtn.onClick = [this, s, t] { showFxMenu (typeBtn, t, [this, s] (int nt) { d.p.setFxType (s, nt); d.e.requestRebuild(); }); };
+            typeBtn.onClick = [this, s] { d.e.fxBrowser = true; d.e.fxBrowserReplace = s; d.e.requestRebuild(); };
             addAndMakeVisible (typeBtn);
             for (auto* b : { &dupBtn, &resetBtn, &delBtn }) { styleBtn (*b, false); addAndMakeVisible (*b); }
             dupBtn.setButtonText (U ("Duplizieren")); dupBtn.setEnabled (! full);
@@ -2378,6 +2487,19 @@ public:
             items.insert (hasOut ? at : items.end(), Item { std::make_unique<Knob> (d, slotParam (s, S_MIX), U ("Effekt-Mix")), U ("Ausgang") });
             for (auto& it : items) addAndMakeVisible (*it.knob);
         }
+        d.p.fxProbe.slot.store (d.e.selectedSlot);                    // Live-Daten fuer den sichtbaren Effekt
+        if (d.e.fxBrowser)
+        {
+            const int rep = d.e.fxBrowserReplace;
+            browser = std::make_unique<FxBrowser> (d, rep >= 0 ? (int) d.p.rawValue (slotParam (rep, S_TYPE)) : -1, [this, rep] (int t)
+            {
+                if (rep >= 0) { d.p.setFxType (rep, t); d.e.selectedSlot = rep; }
+                else if (const int sl = d.p.addFx (scope, t); sl >= 0) d.e.selectedSlot = sl;
+                d.e.fxBrowser = false; d.e.requestRebuild();
+            });
+            browser->onClose = [this] { d.e.fxBrowser = false; d.e.requestRebuild(); };
+            addAndMakeVisible (*browser);
+        }
     }
     static void styleBtn (juce::TextButton& b, bool strong)
     {
@@ -2386,35 +2508,49 @@ public:
         b.setColour (juce::ComboBox::outlineColourId, theme::line);
     }
 
-    // Ziehen in der Kette: Platz aus der Mausposition, beim Loslassen umsortieren
-    int dropIndex (const FxChainRow& row, int yInPage) const
+    void selectRow (int slot) { d.e.selectedSlot = slot; d.e.requestRebuild(); }
+    // Drag-and-Drop: Zeilen umsortieren ("tkfx:<slot>") oder Effekte aus dem Browser einsetzen ("tkadd:<typ>")
+    bool isInterestedInDragSource (const SourceDetails& e) override
+    {
+        const auto t = e.description.toString();
+        return t.startsWith ("tkfx:") || t.startsWith ("tkadd:");
+    }
+    int insertIndex (int y, int skipSlot) const
     {
         int idx = 0;
-        for (auto& r : rows)
-            if (r.get() != &row && r->getBounds().getCentreY() < yInPage) ++idx;
+        for (auto& r : rows) if (r->slot != skipSlot && r->getBounds().getCentreY() < y) ++idx;
         return idx;
     }
-    void dragRow (const FxChainRow& row, int yInPage)
+    void showLine (int y, int skipSlot)
     {
-        const int idx = dropIndex (row, yInPage);
-        int lineY = listTop;
-        int seen = 0;
+        const int idx = insertIndex (y, skipSlot);
+        int seen = 0, lineY = listTop;
         for (auto& r : rows)
         {
-            if (r.get() == &row) continue;
+            if (r->slot == skipSlot) continue;
             if (seen == idx) { lineY = r->getY() - 3; break; }
-            lineY = r->getBottom() + 3; ++seen;
+            lineY = r->getBottom() + 2; ++seen;
         }
-        dropLine = lineY; repaint();
+        if (lineY != dropLine) { dropLine = lineY; repaint(); }
     }
-    void dropRow (const FxChainRow& row, int yInPage)
+    static int dragSlot (const SourceDetails& e) { const auto t = e.description.toString(); return t.startsWith ("tkfx:") ? t.fromFirstOccurrenceOf (":", false, false).getIntValue() : -1; }
+    void itemDragMove (const SourceDetails& e) override { if (e.localPosition.x < 310) showLine (e.localPosition.y, dragSlot (e)); else if (dropLine >= 0) { dropLine = -1; repaint(); } }
+    void itemDragExit (const SourceDetails&) override { dropLine = -1; repaint(); }
+    void itemDropped (const SourceDetails& e) override
     {
         dropLine = -1;
-        const int idx = dropIndex (row, yInPage);
-        if (idx != row.pos) d.p.moveFx (row.slot, idx);
+        const auto t = e.description.toString();
+        const int slotDragged = dragSlot (e), idx = insertIndex (e.localPosition.y, slotDragged);
+        if (slotDragged >= 0) { if (scopeOf (slotDragged) == scope) d.p.moveFx (slotDragged, idx); }
+        else
+        {
+            const int type = t.fromFirstOccurrenceOf (":", false, false).getIntValue();
+            const int sl = d.p.addFx (scope, type, e.localPosition.x < 310 ? idx : -1);
+            if (sl >= 0) d.e.selectedSlot = sl;
+            d.e.fxBrowser = false;
+        }
         d.e.requestRebuild();
     }
-    void selectRow (int slot) { d.e.selectedSlot = slot; d.e.requestRebuild(); }
     void rowMenu (FxChainRow& row)
     {
         juce::PopupMenu m;
@@ -2427,7 +2563,7 @@ public:
         {
             if (sp == nullptr || r == 0) return;
             auto* self = sp.getComponent(); auto& d = self->d;
-            if (r == 1) { showFxMenu (self->typeBtn.isVisible() ? (juce::Component&) self->typeBtn : (juce::Component&) *self, (int) d.p.rawValue (slotParam (slot, S_TYPE)), [self, slot] (int t) { self->d.p.setFxType (slot, t); self->d.e.selectedSlot = slot; self->d.e.requestRebuild(); }); return; }
+            if (r == 1) { d.e.fxBrowser = true; d.e.fxBrowserReplace = slot; d.e.selectedSlot = slot; d.e.requestRebuild(); return; }
             if (r == 2) { const int n = d.p.duplicateFx (slot); if (n >= 0) d.e.selectedSlot = n; }
             if (r == 3) d.p.moveFx (slot, pos - 1);
             if (r == 4) d.p.moveFx (slot, pos + 1);
@@ -2452,6 +2588,7 @@ public:
         hintArea = left.removeFromBottom (60);
 
         right = b;
+        if (browser != nullptr) browser->setBounds (b);
         if (view == nullptr) return;
         auto head = b.removeFromTop (40);
         typeBtn.setBounds (head.removeFromLeft (260));
@@ -2559,6 +2696,7 @@ private:
     std::unique_ptr<Spectrum> analyzer; std::unique_ptr<FxVisual> visual;
     std::unique_ptr<EqGraph> eqGraph; std::unique_ptr<ForgeView> forgeView; std::unique_ptr<FxCurveEdit> curveEdit; std::unique_ptr<FxStepEdit> stepEdit;
     juce::Component* view = nullptr; int visualKey = -1;
+    std::unique_ptr<FxBrowser> browser;
     std::vector<std::unique_ptr<juce::TextButton>> bandTabs;
 };
 
@@ -2611,17 +2749,19 @@ void FxChainRow::mouseDown (const juce::MouseEvent& e)
 }
 void FxChainRow::mouseDrag (const juce::MouseEvent& e)
 {
+    // Ziehen ueber das Drag-and-Drop von JUCE: die Zeile haengt als Bild an der Maus, die Seite zeigt die Einfuegelinie
     if (e.mods.isPopupMenu() || powerArea().contains (e.getMouseDownPosition()) || removeArea().contains (e.getMouseDownPosition())) return;
-    if (! dragging && e.getDistanceFromDragStart() < 5) return;
-    dragging = true;
-    setAlwaysOnTop (true);
-    setTopLeftPosition (getX(), e.getEventRelativeTo (&page).y - e.getMouseDownY());
-    page.dragRow (*this, e.getEventRelativeTo (&page).y);
+    if (dragging || e.getDistanceFromDragStart() < 5) return;
+    if (auto* c = juce::DragAndDropContainer::findParentDragContainerFor (this))
+    {
+        dragging = true;
+        c->startDragging ("tkfx:" + String (slot), this, juce::ScaledImage (createComponentSnapshot (getLocalBounds())), true);
+    }
 }
 void FxChainRow::mouseUp (const juce::MouseEvent& e)
 {
     if (e.mods.isPopupMenu()) return;
-    if (dragging) { dragging = false; page.dropRow (*this, e.getEventRelativeTo (&page).y); return; }
+    if (dragging) { dragging = false; return; }
     if (powerArea().contains (e.getMouseDownPosition())) return;
     if (removeArea().contains (e.getMouseDownPosition())) { d.p.removeFx (slot); d.e.requestRebuild(); return; }
     page.selectRow (slot);
@@ -4622,6 +4762,7 @@ void TekkforgeEditor::rebuild()
     keys->setColour (juce::MidiKeyboardComponent::textLabelColourId, theme::dim);
     keys->setColour (juce::MidiKeyboardComponent::keyDownOverlayColourId, theme::accent (mode));
     keys->setColour (juce::MidiKeyboardComponent::mouseOverKeyOverlayColourId, theme::accent (mode).withAlpha (0.3f));
+    proc.fxProbe.slot.store (-1);          // die FX-Seite setzt es wieder, wenn sie offen ist
     ctx.reset (new Ed { *this, proc, mode, theme::accent (mode) });
     live->sync();
     look->accent = ctx->acc; look->refresh();

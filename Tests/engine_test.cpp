@@ -315,6 +315,41 @@ int main()
         check (r.ok && std::fabs (r.endHz - 52.0f) < 1.5f && std::fabs (r.startHz - 500.0f) < 40.0f, "Kick-Analyse findet Start und Tail");
     }
 
+    // Forge darf der Kick den Druck nicht nehmen: Spitze der ersten 15 ms gegen den Koerper 40-150 ms
+    {
+        const auto punchDb = [&] (bool forge, bool newWay)
+        {
+            auto v = defaults(); v[G_MODE] = KICK; v[G_LIMIT] = 0;
+            if (forge)
+            {
+                v[(size_t) slotParam (0, S_TYPE)] = FX_FORGE; v[(size_t) slotParam (0, S_MIX)] = 1;
+                const FxP* info = fxInfo (FX_FORGE);
+                for (int k = 0; k < FX_PARAMS; ++k) v[(size_t) slotParam (0, S_P1 + k)] = fxNorm (info[k], info[k].def);
+                if (! newWay)
+                {   // so war Forge vorher: 3 Baender, fester Angleich, kein Punch
+                    v[(size_t) slotParam (0, S_P1)] = fxNorm (info[0], 3); v[(size_t) slotParam (0, S_P1 + 32)] = 0; v[(size_t) slotParam (0, S_P1 + 33)] = 0;
+                    v[(size_t) slotParam (0, S_P1 + 7)] = fxNorm (info[7], 3); v[(size_t) slotParam (0, S_P1 + 8)] = fxNorm (info[8], 6);
+                    v[(size_t) slotParam (0, S_P1 + 12)] = fxNorm (info[12], 6); v[(size_t) slotParam (0, S_P1 + 13)] = fxNorm (info[13], 6);
+                }
+            }
+            eng->reset(); std::vector<float> L, R; render (*eng, v, 33, 0.3f, 0.3f, L, R);
+            float pk = 0; double body = 0; int bn = 0;
+            for (size_t i = 0; i < L.size(); ++i)
+            {
+                if (i < (size_t) (SR * 0.015f)) pk = std::max (pk, std::fabs (L[i]));
+                if (i >= (size_t) (SR * 0.04f) && i < (size_t) (SR * 0.15f)) { body += (double) L[i] * L[i]; ++bn; }
+            }
+            // zusaetzlich: Gesamtpegel und Sub-Anteil (unter 100 Hz) ausgeben
+            double all = 0, sub = 0; float lp1 = 0, lp2 = 0; const float k = 1.0f - std::exp (-2.0f * 3.14159265f * 100.0f / SR);
+            for (size_t i = 0; i < L.size() && i < (size_t) (SR * 0.3f); ++i) { lp1 += k * (L[i] - lp1); lp2 += k * (lp1 - lp2); all += (double) L[i] * L[i]; sub += (double) lp2 * lp2; }
+            std::printf ("   %s: Spitze %.2f, RMS %.3f, Sub-Anteil %.0f %%\n", forge ? (newWay ? "Forge neu" : "Forge alt") : "ohne", pk, std::sqrt (all / (SR * 0.3)), 100.0 * sub / all);
+            return 20.0 * std::log10 (pk / std::sqrt (body / bn));
+        };
+        const double dry = punchDb (false, false), oldF = punchDb (true, false), newF = punchDb (true, true);
+        std::printf ("Punch: ohne Forge %.1f dB, Forge vorher %.1f dB, Forge neu %.1f dB\n", dry, oldF, newF);
+        check (newF > dry - 2.0, "Forge behaelt den Punch");
+    }
+
     // Stimmung
     {
         auto v = defaults(); v[G_MODE] = KICK;

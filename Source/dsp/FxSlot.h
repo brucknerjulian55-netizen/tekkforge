@@ -23,6 +23,8 @@ class FxSlot
 public:
     const FxContext* ctx = nullptr;
     const std::atomic<float>* curve = nullptr;     // gezeichnete Kurve dieses Slots, FX_CURVE_POINTS Werte 0..1
+    /** Messwerte fuer die Anzeige, jeder Effekt legt fest, was drin steht (z. B. 0 = Gain-Reduktion in dB) */
+    std::array<std::atomic<float>, 8> meter {};
     float curveAt (float x) const                  // x 0..1, linear zwischen den Punkten
     {
         if (curve == nullptr) return x;
@@ -69,7 +71,7 @@ public:
         }
         for (auto& x : xo) x.reset();
         for (auto& e : ottEnv) e = 0;
-        tFast = tSlow = 0; duckEnv = 0; distEnv = filtEnv = compRms = 0; crushLeft[0] = 0; crushLeft[1] = 1 << 30; svf2[0].reset(); svf2[1].reset(); tapeKey = 1.0e9f; ringPh = 0; gateNow = 1;
+        tFast = tSlow = 0; duckEnv = 0; distEnv = filtEnv = compRms = 0; crushLeft[0] = 0; crushLeft[1] = 1 << 30; svf2[0].reset(); svf2[1].reset(); tapeKey = 1.0e9f; thumpKey = bumpKey = bumpFreq = -1; ringPh = 0; gateNow = 1;
         std::memset (shiftZ, 0, sizeof shiftZ); shiftPh[0] = shiftPh[1] = 0; shiftFb[0] = shiftFb[1] = 0;
         duckTime = 1.0e6f; lastBeat = -1.0e9; lastNotes = -1; sideOver = false;
         phaser.reset(); forge.reset(); eqx.reset(); scPhaseStart = 0; wr = 0; lfo = 0; holdCount = 0; envDb = 0; lastEqKey = 1e30f;
@@ -108,7 +110,7 @@ public:
             case FX_CHORUS:     modDelay (L, R, n, p[0], p[1] * 6.0f, p[2], p[3], p[4], p[5], (int) p[8]); break;
             case FX_FLANGER:    modDelay (L, R, n, p[0], p[1] * p[2], p[2], p[3], p[4], p[5]); break;
             case FX_PHASER:     phaser.process (L, R, n, p[0], p[1], p[2], p[3], std::max (2, (int) std::round (p[4])), p[5], sr, (int) p[8], p[9], p[10], p[11]); break;
-            case FX_FORGE:      forge.process (L, R, n, p, sr); break;
+            case FX_FORGE:      forge.process (L, R, n, p, sr); for (int k = 0; k < FORGE_BANDS; ++k) meter[(size_t) k].store (forge.bandPeak[k]); break;
             case FX_DESTRUCTOR: destructor (L, R, n, p); break;
             case FX_CRUSH:      crush (L, R, n, p); break;
             case FX_DELAY:      delay (L, R, n, p); break;
@@ -138,29 +140,56 @@ public:
     }
 
 private:
+public:
+    /** Kennlinien der Verzerrung: 0..9 wie bisher, dazu fuenf neue wie bei Serum */
+    static float distShape (float x, int t, float asym)
+    {
+        switch (t)
+        {
+            case 10: return x >= 0 ? 1.0f - std::exp (-x * 1.6f) : -0.18f * (1.0f - std::exp (x * 1.6f));          // Diode 1: eine Seite fast zu
+            case 11: return x >= 0 ? softClip (x) : -0.55f * softClip (-x * 0.6f);                                  // Diode 2: weichere Gegenseite
+            case 12: { const float u = (x + 1.0f) * 0.25f; return 4.0f * std::fabs (u - std::floor (u + 0.5f)) - 1.0f; }   // Lin Fold: Dreieck
+            case 13: { const float c = std::clamp (x, -1.5f, 1.5f); return softClip (c * std::fabs (c) * 1.2f); }     // Zero-Square: um Null gequetscht
+            case 14: return softClip (x);                                                                         // Downsample: Treppe kommt in der Schleife
+            default: return shape (x, t, asym);
+        }
+    }
+private:
     void distortion (float* L, float* R, int n, const float* p)
     {
-        const float g = dbToGain (p[0]), out = dbToGain (p[5]); const int t = (int) p[1], area = (int) p[7];
+        const float g = dbToGain (p[0]), out = dbToGain (p[5]); const int t = (int) p[1], area = (int) p[7], pre = (int) p[8];
         setLowcut (p[4]); setTone (p[2]);
-        const float atk = std::exp (-1.0f / (0.004f * sr)), rel = std::exp (-1.0f / (0.1f * sr)), base = shape (p[3] * 0.3f, t, p[3]);
+        if (pre > 0) for (int c = 0; c < 2; ++c) svf[c].set (p[9], p[10] * 0.9f, sr);
+        const float atk = std::exp (-1.0f / (0.004f * sr)), rel = std::exp (-1.0f / (0.1f * sr)), base = distShape (p[3] * 0.3f, t, p[3]);
+        const int every = t == 14 ? 1 + (int) (p[0] / 48.0f * 30.0f * sr / 44100.0f) : 1;
+        float pin = 0, pout = 0;
         for (int i = 0; i < n; ++i)
         {
             float a = L[i], b = R[i];
+            if (pre > 0)
+            {
+                // Vorfilter: nur der gefilterte Teil wird verzerrt, wie bei Serum
+                static const int mode[4] = { 0, 0, 1, 2 };
+                a = svf[0].process (a, mode[pre]); b = svf[1].process (b, mode[pre]);
+            }
+            pin = std::max (pin, std::max (std::fabs (a), std::fabs (b)));
             if (area > 0) { const float m = 0.5f * (a + b), sd = 0.5f * (a - b); a = area == 1 ? m : sd; b = area == 1 ? sd : m; }
             float gg = g;
             if (p[6] != 0.0f)
             {
-                // Dynamik: lauter Eingang faehrt den Drive hoch (positiv) oder runter (negativ)
                 const float lv = std::max (std::fabs (a), std::fabs (b));
                 distEnv = lv > distEnv ? atk * distEnv + (1 - atk) * lv : rel * distEnv + (1 - rel) * lv;
                 gg *= dbToGain (p[6] * 18.0f * std::clamp ((20.0f * std::log10 (distEnv + 1e-6f) + 36.0f) / 36.0f, 0.0f, 1.0f));
             }
-            a = post[0].lp (hp[0].hp (shape (a * gg + p[3] * 0.3f, t, p[3]) - base)) * out;
-            if (area == 0) b = post[1].lp (hp[1].hp (shape (b * gg + p[3] * 0.3f, t, p[3]) - base)) * out;
+            a = post[0].lp (hp[0].hp (distShape (a * gg + p[3] * 0.3f, t, p[3]) - base)) * out;
+            if (area == 0) b = post[1].lp (hp[1].hp (distShape (b * gg + p[3] * 0.3f, t, p[3]) - base)) * out;
+            if (t == 14) { if (holdCount++ % every == 0) { hold[0] = a; hold[1] = b; } a = hold[0]; b = hold[1]; }
             if (area == 1) { L[i] = a + b; R[i] = a - b; }
             else if (area == 2) { L[i] = b + a; R[i] = b - a; }
             else { L[i] = a; R[i] = b; }
+            pout = std::max (pout, std::max (std::fabs (L[i]), std::fabs (R[i])));
         }
+        meter[0].store (pin); meter[1].store (pout);
     }
     void filter (float* L, float* R, int n, const float* p)
     {
@@ -224,15 +253,30 @@ private:
     }
     void destructor (float* L, float* R, int n, const float* p)
     {
-        // Kette: Drive -> Wavefold -> Sample-Crush -> eingebauter Phaser
-        const float g = dbToGain (p[0]), fold = p[1];
+        // Kette: (Thump) -> Drive im Charakter -> Wavefold -> Sample-Crush -> eingebauter Phaser -> Filter
+        const int chr = (int) p[6];
+        const float g = dbToGain (p[0] + (p[7] > 0.5f ? 20.0f : 0.0f)), fold = p[1];
         const int every = 1 + (int) (p[2] * p[2] * 24.0f * sr / 44100.0f);
+        if (p[8] > 0.001f && std::fabs (p[8] - thumpKey) > 1e-4f) { thumpKey = p[8]; for (int c = 0; c < 2; ++c) eq[c][2].set (Biquad::LOWSHELF, 85, p[8] * 9.0f, 0.8f, sr); }
+        const auto character = [chr] (float x)
+        {
+            switch (chr)
+            {
+                case 1: return shape (x, 4);                                                // Roehre
+                case 2: return x > 0 ? softClip (x * 1.5f) : softClip (x * 0.8f) * 0.9f;    // Transistor, ungleich
+                case 3: return softClip (x + 0.12f * x * x);                                // Tape
+                case 4: return x >= 0 ? 1.0f - std::exp (-x * 1.6f) : -0.25f * (1.0f - std::exp (x * 1.6f));   // Diode
+                default: return softClip (x);                                               // Klassisch wie bisher
+            }
+        };
         for (int i = 0; i < n; ++i)
         {
             for (int c = 0; c < 2; ++c)
             {
-                float x = (c ? R[i] : L[i]) * g;
-                float y = softClip (x);
+                float in = c ? R[i] : L[i];
+                if (p[8] > 0.001f) in = eq[c][2].process (in);
+                float x = in * g;
+                float y = character (x);
                 if (fold > 0) y = y + fold * (std::sin (x * 2.2f) - y);
                 (c ? R[i] : L[i]) = y;
             }
@@ -246,6 +290,14 @@ private:
             phaser.process (wl, wr2, n, p[4], 0.85f, 900.0f, p[5], 8, 0.5f, sr);
             for (int i = 0; i < n; ++i) { L[i] += (wl[i] - L[i]) * p[3]; R[i] += (wr2[i] - R[i]) * p[3]; }
         }
+        const bool filt = p[9] > 21.0f || p[10] < 19999.0f; const float og = dbToGain (p[11]);
+        if (filt) { setLowcut (p[9]); setTone (p[10]); }
+        if (filt || og != 1.0f)
+            for (int i = 0; i < n; ++i)
+            {
+                if (filt) { L[i] = post[0].lp (hp[0].hp (L[i])); R[i] = post[1].lp (hp[1].hp (R[i])); }
+                L[i] *= og; R[i] *= og;
+            }
     }
     void crush (float* L, float* R, int n, const float* p)
     {
@@ -254,8 +306,11 @@ private:
         const bool split = p[7] > 0.5f;
         setLowcut (p[4]); setTone (p[2]);
         const auto next = [&] { return std::max (1, (int) std::round (every * (1.0f + p[6] * (noise() * 2.0f - 1.0f) * 0.75f))); };
+        const bool aa = p[8] > 0.5f;
+        if (aa) for (int c = 0; c < 2; ++c) svf2[c].set (0.45f * sr / every, 0.1f, sr);
         for (int i = 0; i < n; ++i)
         {
+            if (aa) { L[i] = svf2[0].process (L[i], 0); R[i] = svf2[1].process (R[i], 0); }   // Anti-Alias: vor dem Halten tiefpassen
             const float d = p[3] * (noise() - 0.5f) / steps;
             if (--crushLeft[0] <= 0) { crushLeft[0] = next(); hold[0] = std::round ((L[i] + d) * steps) / steps; if (! split) { hold[1] = std::round ((R[i] + d) * steps) / steps; crushLeft[1] = crushLeft[0]; } }
             if (split && --crushLeft[1] <= 0) { crushLeft[1] = next(); hold[1] = std::round ((R[i] + d) * steps) / steps; }
@@ -363,7 +418,8 @@ private:
     void clipper (float* L, float* R, int n, const float* p)
     {
         const float g = dbToGain (p[0]), ceil = dbToGain (p[1]), s = p[2], out = dbToGain (p[5]);
-        const int area = (int) p[6];
+        const int area = (int) p[6], art = (int) p[7];
+        int clipped = 0; float peakIn = 0;
         setLowcut (p[3]); setTone (p[4]);
         for (int i = 0; i < n; ++i)
         {
@@ -372,13 +428,23 @@ private:
             for (int c = 0; c < (area > 0 ? 1 : 2); ++c)
             {
                 const float x = v[c] * g / ceil;
-                const float y = std::clamp (x, -1.0f, 1.0f) * (1 - s) + softClip (x) * s;
+                float y;
+                switch (art)
+                {
+                    case 1: y = softClip (x * (1.0f + s)); break;                                                      // Weich
+                    case 2: y = std::tanh (x * 1.1f + 0.08f * x * x) - std::tanh (0.0f); break;                        // Analog, etwas ungleich
+                    case 3: { const float h = std::clamp (x, -1.0f, 1.0f); y = h + 0.12f * std::sin (std::clamp (x - h, -3.0f, 3.0f) * 3.0f); break; }   // Tekk: hart mit Rest
+                    default: y = std::clamp (x, -1.0f, 1.0f) * (1 - s) + softClip (x) * s; break;                       // Hart wie bisher
+                }
+                if (std::fabs (x) > 1.0f) ++clipped;
+                peakIn = std::max (peakIn, std::fabs (x));
                 v[c] = post[c].lp (hp[c].hp (y * ceil)) * out;
             }
             if (area == 1) { L[i] = v[0] + v[1]; R[i] = v[0] - v[1]; }
             else if (area == 2) { L[i] = v[1] + v[0]; R[i] = v[1] - v[0]; }
             else { L[i] = v[0]; R[i] = v[1]; }
         }
+        meter[0].store ((float) clipped / (float) std::max (1, n * (area > 0 ? 1 : 2))); meter[1].store (20.0f * std::log10 (peakIn + 1e-6f));
     }
     void sidechain (float* L, float* R, int n, const float* p)
     {
@@ -477,6 +543,21 @@ private:
             L[i] = a * out; R[i] = b * out;
         }
     }
+public:
+    /** Kennlinien des Waveshapers, auch fuer die Anzeige */
+    static float shaperCurve (float x, int t)
+    {
+        switch (t)
+        {
+            case 0: return std::sin (std::clamp (x, -32.0f, 32.0f));
+            case 1: return std::round (std::clamp (x, -1.0f, 1.0f) * 5.0f) / 5.0f;
+            case 2: { const float a = std::clamp (x, -1.0f, 1.0f); return (a > 0 ? 1.0f : -1.0f) * (std::exp (std::fabs (a) * 2.0f) - 1.0f) / 6.39f; }
+            case 3: { const float a = std::clamp (x, -1.0f, 1.0f); return a * a * a; }
+            case 4: { const float a = softClip (x); return 4 * a * a * a - 3 * a; }
+            default: return std::clamp (x * 2.0f, -1.0f, 1.0f);
+        }
+    }
+private:
     void shaper (float* L, float* R, int n, const float* p)
     {
         const int t = (int) p[0]; const float g = dbToGain (p[1]), bias = p[2] * 0.5f, out = dbToGain (p[5]);
@@ -486,15 +567,7 @@ private:
         {
             x = x * g + bias;
             if (drawn) return curveAt ((std::clamp (x, -1.0f, 1.0f) + 1.0f) * 0.5f) * 2.0f - 1.0f;
-            switch (t)
-            {
-                case 0: return std::sin (std::clamp (x, -32.0f, 32.0f));
-                case 1: return std::round (std::clamp (x, -1.0f, 1.0f) * 5.0f) / 5.0f;
-                case 2: { const float a = std::clamp (x, -1.0f, 1.0f); return (a > 0 ? 1.0f : -1.0f) * (std::exp (std::fabs (a) * 2.0f) - 1.0f) / 6.39f; }
-                case 3: { const float a = std::clamp (x, -1.0f, 1.0f); return a * a * a; }
-                case 4: { const float a = softClip (x); return 4 * a * a * a - 3 * a; }
-                default: return std::clamp (x * 2.0f, -1.0f, 1.0f);
-            }
+            return shaperCurve (x, t);
         };
         for (int i = 0; i < n; ++i)
         {
@@ -586,6 +659,9 @@ private:
         const float dr = 1.0f + p[0] * 8.0f, comp = 1.0f / (1.0f + p[0] * 1.5f), out = dbToGain (p[5]);
         setTone (p[3]);
         if (p[4] != tapeKey) { tapeKey = p[4]; for (int c = 0; c < 2; ++c) eq[c][0].set (Biquad::LOWSHELF, 90, p[4], 0.7f, sr); }
+        const bool bump = p[8] > 0.01f;
+        if (bump && (p[8] != bumpKey || p[9] != bumpFreq)) { bumpKey = p[8]; bumpFreq = p[9]; for (int c = 0; c < 2; ++c) eq[c][1].set (Biquad::PEAK, p[9], p[8], 1.4f, sr); }
+        if (p[10] > 0.001f) setTone (p[3] * (1.0f - 0.75f * p[10]));      // Alter: Hoehen gehen verloren
         for (int i = 0; i < n; ++i)
         {
             lfo += p[7] / sr; if (lfo >= 1) lfo -= 1;
@@ -594,9 +670,11 @@ private:
             dl[0][(size_t) wr] = L[i]; dl[1][(size_t) wr] = R[i];
             const float a = readDl (0, t), b = readDl (1, t);
             if (++wr >= dlLen) wr = 0;
-            const float hiss = p[6] > 0 ? (noise() - 0.5f) * p[6] * 0.02f : 0.0f;
-            L[i] = post[0].lp (eq[0][0].process (softClip (a * dr) * comp + hiss)) * out;
-            R[i] = post[1].lp (eq[1][0].process (softClip (b * dr) * comp + hiss)) * out;
+            const float hiss = (p[6] + p[10] * 0.3f) > 0 ? (noise() - 0.5f) * (p[6] + p[10] * 0.3f) * 0.02f : 0.0f;
+            float ya = eq[0][0].process (softClip (a * dr) * comp + hiss), yb = eq[1][0].process (softClip (b * dr) * comp + hiss);
+            if (bump) { ya = eq[0][1].process (ya); yb = eq[1][1].process (yb); }
+            L[i] = post[0].lp (ya) * out;
+            R[i] = post[1].lp (yb) * out;
         }
     }
     /** Rhythmisches Gate im Takt des Hosts */
@@ -637,7 +715,7 @@ private:
     std::vector<float> dl[2];
     Comb comb[2][8]; AllPass ap[2][4];
     Svf svf[2], svf2[2]; OnePole hp[2], post[2];
-    float distEnv = 0, filtEnv = 0, compRms = 0; int crushLeft[2] { 0, 0 };
+    float distEnv = 0, filtEnv = 0, compRms = 0, thumpKey = -1, bumpKey = -1, bumpFreq = -1; int crushLeft[2] { 0, 0 };
     Biquad eq[2][3];
     Phaser phaser;
     Forge forge;

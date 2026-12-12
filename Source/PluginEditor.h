@@ -39,6 +39,7 @@ public:
     float phaseResult = -2.0f;      // letzter Phasen-Check, -2 = noch keiner
     struct KickStats { float punch = 0, sub = 0, click = 0, length = 0, tailHz = 0; };
     int songKey = -1;
+    bool fxBrowser = false; int fxBrowserReplace = -1;
     juce::String kickInfo;          // Tonart fuer den Stimmungs-Check: 0..11 Dur, 12..23 Moll, -1 = keine
     KickStats kickStats();
     bool auditionOn = true;   // gemerkte Ansichten

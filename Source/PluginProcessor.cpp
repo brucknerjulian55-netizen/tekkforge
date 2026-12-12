@@ -88,7 +88,7 @@ TekkforgeProcessor::TekkforgeProcessor()
     undoTrigger.fn = [this] { takeUndo(); };
     engine.fxOrder = fxOrder.data();
     engine.fxCurves = &fxCurves;
-    engine.envShapes = &envShapes; engine.roll = &roll; engine.fxBranch = fxBranch.data(); engine.branchMix = branchMix.data();
+    engine.envShapes = &envShapes; engine.roll = &roll; engine.probe = &fxProbe; engine.fxBranch = fxBranch.data(); engine.branchMix = branchMix.data();
     engine.curves = &curves;
     engine.modView = &modView;
     engine.samples = samples;
@@ -727,11 +727,18 @@ std::unique_ptr<juce::XmlElement> TekkforgeProcessor::stateToXml()
     for (auto& m : branchMix) bm.add (juce::String (m.load(), 3));
     state.setProperty ("fxbranch", br.joinIntoString (","), nullptr);
     state.setProperty ("fxbmix", bm.joinIntoString (","), nullptr);
-    state.setProperty ("format", 6, nullptr);
+    state.setProperty ("format", 7, nullptr);
     return state.createXml();
 }
 
 /** Presets vor 0.4: Filterarten lagen auf anderen Nummern, Welle war ein Regler und die Tonlage gab es nicht. */
+/** Startwert eines in 2.0 neuen Reglers fuer umgerechnete alte Presets: neutral, damit sie gleich klingen */
+static float legacyNeutral (int type, int k, float def)
+{
+    if (type == FX_FORGE && k == 32) return 0.0f;        // Punch aus
+    if (type == FX_FORGE && k == 33) return 0.0f;        // Auto-Gain wie bisher (fest)
+    return def;
+}
 static void migrateOldState (juce::ValueTree& state)
 {
     const int format = (int) state.getProperty ("format", 0);
@@ -762,12 +769,12 @@ static void migrateOldState (juce::ValueTree& state)
         }
 
     // Vor 0.5: 3 statt 6 Slots je Ebene und 6 Regler je Effekt. In 0.5: 16 Regler. Seit 0.6: 32 Regler.
-    if (format < 6)
+    if (format < 7)
     {
         const int oldSpl = format < 5 ? legacy::SLOTS_PER_LAYER : legacy::V5_SLOTS_PER_LAYER;
-        const int oldStride = format < 5 ? legacy::S_COUNT : legacy::V5_S_COUNT;
+        const int oldStride = format < 5 ? legacy::S_COUNT : format < 6 ? legacy::V5_S_COUNT : legacy::V6_S_COUNT;
         const int oldSlots = format < 5 ? legacy::NUM_SLOTS : legacy::V5_NUM_SLOTS;
-        const int oldFx = format < 5 ? 6 : legacy::V5_FX_PARAMS;
+        const int oldFx = format < 5 ? 6 : format < 6 ? legacy::V5_FX_PARAMS : legacy::V6_FX_PARAMS;
         const auto newSlot = [oldSpl] (int s) { return s < 8 ? s : 8 + ((s - 8) / oldSpl) * SLOTS_PER_LAYER + (s - 8) % oldSpl; };
         if (format < 5)
             for (auto c : state)
@@ -799,19 +806,26 @@ static void migrateOldState (juce::ValueTree& state)
             const auto set = [&] (int k, float n) { put (pre + "p" + juce::String (k + 1), n); };
             // Werte, deren Bereich sich geaendert hat, auf den gleichen echten Wert umrechnen
             float old[6]; for (int k = 0; k < 6; ++k) old[k] = get (k);
-            if (type == FX_SIDECHAIN) set (0, std::round (old[0] * 3.0f) / 6.0f);
-            if (type == FX_PHASER) set (4, (2.0f + old[4] * 10.0f - 2.0f) / 22.0f);
-            if (type == FX_DIST) set (1, std::round (old[1] * 3.0f) / 9.0f);       // 4 -> 10 Arten
-            if (type == FX_FILTER) set (0, std::round (old[0] * 3.0f) / 6.0f);     // 4 -> 7 Arten
-            if (type == FX_GATE) set (0, std::round (old[0] * 5.0f) / 6.0f);       // 6 -> 7 Muster
+            if (format < 6)
+            {
+                if (type == FX_SIDECHAIN) set (0, std::round (old[0] * 3.0f) / 6.0f);
+                if (type == FX_PHASER) set (4, (2.0f + old[4] * 10.0f - 2.0f) / 22.0f);
+                if (type == FX_DIST) old[1] = std::round (old[1] * 3.0f) / 9.0f;     // 4 -> 10 Arten
+                if (type == FX_FILTER) old[0] = std::round (old[0] * 3.0f) / 6.0f;   // 4 -> 7 Arten
+                if (type == FX_GATE) set (0, std::round (old[0] * 5.0f) / 6.0f);     // 6 -> 7 Muster
+            }
+            // Arten, die in 2.0 mehr Stufen haben: gleicher Index, neue Skala
+            if (type == FX_DIST) set (1, std::round (old[1] * 9.0f) / (fxInfo (FX_DIST)[1].max - fxInfo (FX_DIST)[1].min));
+            if (type == FX_FILTER) set (0, std::round (old[0] * 6.0f) / (fxInfo (FX_FILTER)[0].max - fxInfo (FX_FILTER)[0].min));
             // Neue Regler starten so, dass alte Sounds gleich klingen
             for (int k = oldFx; k < FX_PARAMS; ++k)
             {
                 float def = info[k].def;
                 if (format < 5 && ((type == FX_DELAY && k == 6) || (type == FX_REVERB && k == 6))) def = 0;   // kein Sync, kein Pre-Delay
+                def = legacyNeutral (type, k, def);                                                          // neue Regler: so, dass es gleich klingt
                 set (k, fxNorm (info[k], def));
             }
-            if (type == FX_EQ)
+            if (type == FX_EQ && format < 6)
             {
                 // Alter 3-Band-EQ (Low Shelf, Mitte, High Shelf) wird zu Band 1, 2 und 6 des neuen EQ
                 const FxP lo { "", -24, 24, 1, "", 0 }, lf { "", 30, 500, 0.4f, "", 0 }, mf { "", 100, 10000, 0.3f, "", 0 }, hf { "", 1000, 18000, 0.4f, "", 0 };

@@ -118,6 +118,16 @@ struct ModState
     }
 };
 
+// ---------------- Live-Daten des sichtbaren Effekts -----------------------------
+/** Ein- und Ausgang eines Slots als Ringpuffer (Mitte aus L und R), fuer die Anzeigen der Effekte */
+struct FxProbe
+{
+    static constexpr int SIZE = 8192;
+    std::atomic<int> slot { -1 }, write { 0 };
+    std::atomic<float> rate { 44100.0f };
+    std::array<std::atomic<float>, SIZE> in {}, out {}, side {};   // side = Seite (L - R) am Ausgang, fuer das Vektorskop
+};
+
 // ---------------- Gezeichnete Huellkurven wie in Kick 3 -------------------------
 constexpr int ENV_NODES = 10;
 /** Punkte mit Biegung je Abschnitt. x und y von 0 bis 1, der erste Punkt liegt bei x = 0, der letzte bei x = 1. */
@@ -321,10 +331,16 @@ private:
                 for (auto& fl : y.f) fl.set (hz, q[LY_RES], sr);
                 y.combLen = std::clamp (sr / std::max (hz, 30.0f), 2.0f, 2040.0f);
             }
-            float env;
+            float env, attackGain = 1.0f;
             if (y.released) { y.relLevel *= relC; env = y.relLevel; }
             else if (aShape != nullptr) env = aShape->eval (tf / (tA + tD));       // gezeichnet: ueber Attack + Laenge, danach der letzte Punkt
-            else if (tf < tA) env = tf / tA;
+            else if (tf < tA)
+            {
+                // Attack erst hinter dem Drive: sonst hebt die Verzerrung das leise Einblenden wieder an und es klickt.
+                // Davor laeuft die Ebene schon mit voller Kraft, nur hoerbar wird sie weich (Kosinus, ohne Knick am Anfang).
+                if (q[LY_ATT] < 0.5f) env = tf / tA;                                 // ohne Attack wie bisher
+                else { env = 1.0f; attackGain = 0.5f - 0.5f * std::cos (kPi * tf / tA); }
+            }
             else if (tf < tA + tD) { const float x = (tf - tA) / tD; env = sus + (1.0f - sus) * std::pow (1.0f - x, aC); }
             else env = sus;
             y.lastEnv = env;
@@ -440,7 +456,7 @@ private:
             if (stolen) fadeNow *= stealC;
             if (! silent)
             {
-                const float g = velGain * fadeNow;
+                const float g = velGain * fadeNow * attackGain;
                 L[i] += l * g * gl; R[i] += r * g * gr;
             }
             ++y.t;
@@ -472,15 +488,32 @@ public:
     std::array<double, NUM_SLOTS> slotSeconds {};
     std::array<float, NUM_SLOTS> slotPeakIn {}, slotPeakOut {};   // Rechenzeit je Slot seit der letzten Abfrage   // Reihenfolge der FX-Kette je Bereich, NUM_SLOTS Eintraege; nullptr = Slotnummer
     /** Slot rechnen und seine Zeit messen (nur wenn er etwas tut) */
+    FxProbe* probe = nullptr;
     void runSlot (int i, float* L, float* R, int c, const float* v)
     {
         if (v[S_TYPE] < 0.5f || v[S_ON] < 0.5f) { slots[(size_t) i].process (L, R, c, v); return; }
+        const bool watch = probe != nullptr && probe->slot.load (std::memory_order_relaxed) == i;
+        float pre[MAX_CHUNK];
+        if (watch) for (int k = 0; k < c; ++k) pre[k] = 0.5f * (L[k] + R[k]);
         float pin = 0; for (int k = 0; k < c; ++k) pin = std::max (pin, std::max (std::fabs (L[k]), std::fabs (R[k])));
         const auto t0 = std::chrono::steady_clock::now();
         slots[(size_t) i].process (L, R, c, v);
         slotSeconds[(size_t) i] += std::chrono::duration<double> (std::chrono::steady_clock::now() - t0).count();
         float pout = 0; for (int k = 0; k < c; ++k) pout = std::max (pout, std::max (std::fabs (L[k]), std::fabs (R[k])));
         slotPeakIn[(size_t) i] = std::max (slotPeakIn[(size_t) i], pin); slotPeakOut[(size_t) i] = std::max (slotPeakOut[(size_t) i], pout);
+        if (watch)
+        {
+            int w = probe->write.load (std::memory_order_relaxed);
+            for (int k = 0; k < c; ++k)
+            {
+                probe->in[(size_t) w].store (pre[k], std::memory_order_relaxed);
+                probe->out[(size_t) w].store (0.5f * (L[k] + R[k]), std::memory_order_relaxed);
+                probe->side[(size_t) w].store (0.5f * (L[k] - R[k]), std::memory_order_relaxed);
+                w = (w + 1) & (FxProbe::SIZE - 1);
+            }
+            probe->write.store (w, std::memory_order_release);
+            probe->rate.store (sr, std::memory_order_relaxed);
+        }
     }
     /** Kette eines Bereichs. Liegen Effekte in Zweig B, laufen sie parallel auf einer Kopie des Eingangs. */
     void runScope (int scope, float* L, float* R, int c, const float* cur)

@@ -76,6 +76,7 @@ public:
     // FX-Kette: je Position der Slot, der dort laeuft. Leere Slots stehen hinten.
     std::array<std::atomic<int>, tk::NUM_SLOTS> fxOrder;
     tk::FxCurves fxCurves;
+    tk::FxProbe fxProbe;                                   // Live-Daten des gerade sichtbaren Effekts
     std::array<std::atomic<int>, tk::NUM_SLOTS> fxBranch;          // Zweig je Slot (0 = A, 1 = B parallel)
     std::array<std::atomic<float>, tk::NUM_FX_SCOPES> branchMix;   // Mischung der Zweige je Bereich                                 // gezeichnete Kurven (Waveshaper, Sidechain), wandern mit ins Preset
     void resetFxCurve (int slot, int type);

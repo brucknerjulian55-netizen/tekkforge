@@ -46,7 +46,7 @@ constexpr int sampleSlot (int mode, int layer) { return mode * NUM_LAYERS + laye
 // Die Reihenfolge der Kette ist kein Parameter, sie liegt in der Kettenliste (fxOrder), so bleiben Automationen beim Umsortieren am Effekt.
 constexpr int NUM_MASTER_SLOTS = 8, SLOTS_PER_LAYER = 6, NUM_SLOTS = NUM_MASTER_SLOTS + NUM_LAYERS * SLOTS_PER_LAYER;
 constexpr int layerSlot (int layer, int i) { return NUM_MASTER_SLOTS + layer * SLOTS_PER_LAYER + i; }
-constexpr int FX_PARAMS = 32;
+constexpr int FX_PARAMS = 40;
 constexpr int FX_CURVE_POINTS = 64;                 // gezeichnete Kurve je Slot (Waveshaper, Sidechain)
 enum { S_ON = 0, S_TYPE, S_MIX, S_P1, S_COUNT = S_P1 + FX_PARAMS };
 constexpr int NUM_FX_SCOPES = 1 + NUM_LAYERS;      // Master, Ebene 1..3
@@ -59,6 +59,7 @@ namespace legacy
 {
 constexpr int SLOTS_PER_LAYER = 3, NUM_SLOTS = 8 + 3 * 3, S_COUNT = 9;     // bis 0.4
 constexpr int V5_SLOTS_PER_LAYER = 6, V5_NUM_SLOTS = 8 + 3 * 6, V5_S_COUNT = 19, V5_FX_PARAMS = 16;   // 0.5
+constexpr int V6_S_COUNT = 35, V6_FX_PARAMS = 32;                                                        // 0.6 bis 1.0
 }
 
 // Modulation wie in Vital: Quellen laufen pro Stimme, LFO-Formen werden gezeichnet
@@ -138,9 +139,10 @@ inline const FxP* fxInfo (int type)
 {
     static const FxP none[FX_PARAMS] = {};
     #define TK_SYNC(def) {"Sync",0,1,1,"",def,"Frei|Takt","Tempo"}, {"Teiler",0,13,1,"",8,TK_DIVS}
-    static const FxP dist[FX_PARAMS] = { {"Drive",0,48,1,"dB",18}, {"Art",0,9,1,"",3,"Soft|Hard|Fold|Tekk|Tube|Asym|Rectify|Sinus|Bit|Screech"}, {"Ton",500,20000,0.35f,"Hz",8000},
+    static const FxP dist[FX_PARAMS] = { {"Drive",0,48,1,"dB",18}, {"Art",0,14,1,"",3,"Soft|Hard|Fold|Tekk|Tube|Asym|Rectify|Sinus|Bit|Screech|Diode 1|Diode 2|Lin Fold|Zero-Square|Downsample"}, {"Ton",500,20000,0.35f,"Hz",8000},
                                          {"Asym",0,1,1,"",0.2f}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Output",-24,12,1,"dB",-6},
-                                         {"Dynamik",-1,1,1,"",0,nullptr,"Erweitert"}, {"Bereich",0,2,1,"",0,"Stereo|Mitte|Seite"} };
+                                         {"Dynamik",-1,1,1,"",0,nullptr,"Erweitert"}, {"Bereich",0,2,1,"",0,"Stereo|Mitte|Seite"},
+                                         {"Vorfilter",0,3,1,"",0,"Aus|Tiefpass|Hochpass|Bandpass","Vorfilter"}, {"Vor-Freq",20,20000,0.3f,"Hz",1000}, {"Vor-Reso",0,1,1,"",0.3f} };
     static const FxP filt[FX_PARAMS] = { {"Art",0,6,1,"",0,"LP 12|HP 12|BP|Notch|LP 24|HP 24|Peak"}, {"Cutoff",20,20000,0.3f,"Hz",2500}, {"Reso",0,1,1,"",0.2f},
                                          {"Drive",0,24,1,"dB",0}, {"LFO Rate",0.05f,20,0.4f,"Hz",1}, {"LFO Tiefe",0,1,1,"",0},
                                          TK_SYNC(0),
@@ -157,10 +159,12 @@ inline const FxP* fxInfo (int type)
                                          TK_SYNC(0),
                                          {"LFO Form",0,3,1,"",0,"Sinus|Dreieck|Rampe|Zufall","Charakter"}, {"Spreizung",0,1,1,"",0}, {"Feedback Ton",500,20000,0.35f,"Hz",20000}, {"Drive",0,24,1,"dB",0} };
     static const FxP dest[FX_PARAMS] = { {"Drive",0,48,1,"dB",24}, {"Fold",0,1,1,"",0.4f}, {"Crush",0,1,1,"",0.15f},
-                                         {"Phaser",0,1,1,"",0.6f}, {"Ph Rate",0.02f,8,0.4f,"Hz",0.6f}, {"Ph Feedb",-0.95f,0.95f,1,"",0.6f} };
+                                         {"Phaser",0,1,1,"",0.6f}, {"Ph Rate",0.02f,8,0.4f,"Hz",0.6f}, {"Ph Feedb",-0.95f,0.95f,1,"",0.6f},
+                                         {"Charakter",0,4,1,"",0,"Klassisch|Röhre|Transistor|Tape|Diode","Charakter"}, {"Punish",0,1,1,"",0,"Aus|An"}, {"Thump",0,1,1,"",0},
+                                         {"Hochpass",20,500,0.4f,"Hz",20,nullptr,"Filter"}, {"Tiefpass",1000,20000,0.35f,"Hz",20000}, {"Output",-24,12,1,"dB",0} };
     static const FxP crus[FX_PARAMS] = { {"Bits",2,16,1,"bit",8}, {"Downsample",1,40,0.5f,"x",4}, {"Ton",500,20000,0.35f,"Hz",14000},
                                          {"Dither",0,1,1,"",0}, {"Lowcut",20,800,0.4f,"Hz",20}, {"Output",-24,12,1,"dB",0},
-                                         {"Jitter",0,1,1,"",0,nullptr,"Erweitert"}, {"Stereo-Versatz",0,1,1,"",0,"Aus|An"} };
+                                         {"Jitter",0,1,1,"",0,nullptr,"Erweitert"}, {"Stereo-Versatz",0,1,1,"",0,"Aus|An"}, {"Anti-Alias",0,1,1,"",0,"Aus|An"} };
     static const FxP dela[FX_PARAMS] = { {"Zeit",1,1500,0.4f,"ms",265}, {"Feedback",0,0.95f,1,"",0.4f}, {"Ton",500,20000,0.35f,"Hz",6000},
                                          {"Lowcut",20,2000,0.35f,"Hz",250}, {"Ping-Pong",0,1,1,"",0.7f}, {"Breite",0,1,1,"",1},
                                          {"Sync",0,1,1,"",1,"Frei|Takt","Takt"}, {"Teiler",0,13,1,"",6,TK_DIVS}, {"Ducking",0,1,1,"",0,nullptr,"Ducking"},
@@ -178,7 +182,7 @@ inline const FxP* fxInfo (int type)
                                          {"Lookahead",0,5,1,"ms",0}, {"Erkennung",0,1,1,"",0,"Peak|RMS"}, {"Sidechain",0,4,1,"",0,"Intern|Extern|Ebene 1|Ebene 2|Ebene 3"} };
     static const FxP clip[FX_PARAMS] = { {"Drive",0,36,1,"dB",6}, {"Decke",-24,0,1,"dB",-1}, {"Weich",0,1,1,"",0.2f},
                                          {"Lowcut",20,800,0.4f,"Hz",20}, {"Ton",500,20000,0.35f,"Hz",20000}, {"Output",-24,12,1,"dB",0},
-                                         {"Bereich",0,2,1,"",0,"Stereo|Mitte|Seite","Erweitert"} };
+                                         {"Bereich",0,2,1,"",0,"Stereo|Mitte|Seite","Erweitert"}, {"Art",0,3,1,"",0,"Hart|Weich|Analog|Tekk","Charakter"} };
     static const FxP side[FX_PARAMS] = { {"Quelle",0,6,1,"",0,"Takt|Note|Audio|Link|Ebene 1|Ebene 2|Ebene 3"}, {"Tiefe",0,1,1,"",0.85f}, {"Attack",0.1f,30,0.5f,"ms",1},
                                          {"Länge",10,600,0.5f,"ms",180}, {"Bis Freq",60,20000,0.35f,"Hz",20000}, {"Pegel",0,1,1,"",0.1f},
                                          {"Form",0,1,1,"",0,"Klassisch|Gezeichnet","Kurve"}, {"Takt-Länge",0,13,1,"",8,TK_DIVS} };
@@ -196,12 +200,15 @@ inline const FxP* fxInfo (int type)
     static const FxP rumb[FX_PARAMS] = { {"Pegel",0,1,1,"",0.5f}, {"Größe",0,1,1,"",0.7f}, {"Tiefpass",80,600,0.4f,"Hz",220}, {"Drive",0,30,1,"dB",12}, {"Ducking",0,1,1,"",0.8f}, {"Output",-24,12,1,"dB",0},
                                          {"Pre-Delay",0,100,0.6f,"ms",0,nullptr,"Erweitert"}, {"Lowcut",20,200,0.4f,"Hz",30} };
     static const FxP tape[FX_PARAMS] = { {"Sättigung",0,1,1,"",0.4f}, {"Wow",0,1,1,"",0.1f}, {"Flutter",0,1,1,"",0.1f}, {"Höhen",1000,20000,0.35f,"Hz",12000}, {"Bass",-6,6,1,"dB",1}, {"Output",-24,12,1,"dB",0},
-                                         {"Rauschen",0,1,1,"",0,nullptr,"Charakter"}, {"Wow-Tempo",0.1f,3,0.5f,"Hz",0.7f} };
+                                         {"Rauschen",0,1,1,"",0,nullptr,"Charakter"}, {"Wow-Tempo",0.1f,3,0.5f,"Hz",0.7f},
+                                         {"Head Bump",0,6,1,"dB",0,nullptr,"Kopf"}, {"Bump-Freq",40,150,0.6f,"Hz",80}, {"Alter",0,1,1,"",0} };
     static const FxP gate[FX_PARAMS] = { {"Muster",0,6,1,"",0,"1/8|1/16|Tresillo|Gallop|Off|Stotter|Eigenes"}, {"Tiefe",0,1,1,"",1}, {"Weich",0,1,1,"",0.15f}, {"Länge",0.1f,1,1,"",0.6f}, {"Takt",0,3,1,"",1,"1/2|1/1|2x|4x"}, {"Output",-24,12,1,"dB",0} };
-    #define TK_FB(n, sat) {"Art",0,12,1,"",sat,TK_SATS,"Band " n}, {"Drive",0,36,1,"dB",6}, {"Dynamik",-1,1,1,"",0}, {"Mix",0,1,1,"",1}, {"Pegel",-24,12,1,"dB",0}
-    static const FxP forg[FX_PARAMS] = { {"Bänder",1,5,1,"",3,"1|2|3|4|5","Bänder"}, {"Trennung 1",30,18000,0.3f,"Hz",120}, {"Trennung 2",30,18000,0.3f,"Hz",1000},
+    #define TK_FB(n, sat) TK_FBD(n, sat, 6)
+    #define TK_FBD(n, sat, drv) {"Art",0,12,1,"",sat,TK_SATS,"Band " n}, {"Drive",0,36,1,"dB",drv}, {"Dynamik",-1,1,1,"",0}, {"Mix",0,1,1,"",1}, {"Pegel",-24,12,1,"dB",0}
+    static const FxP forg[FX_PARAMS] = { {"Bänder",1,5,1,"",2,"1|2|3|4|5","Bänder"}, {"Trennung 1",30,18000,0.3f,"Hz",120}, {"Trennung 2",30,18000,0.3f,"Hz",1000},
                                          {"Trennung 3",30,18000,0.3f,"Hz",5000}, {"Trennung 4",30,18000,0.3f,"Hz",12000}, {"Auto-Gain",0,1,1,"",1,"Aus|An","Ausgang"}, {"Output",-24,12,1,"dB",0},
-                                         TK_FB("1",3), TK_FB("2",6), TK_FB("3",2), TK_FB("4",4), TK_FB("5",1) };
+                                         TK_FBD("1",0,0), TK_FBD("2",6,9), TK_FB("3",2), TK_FB("4",4), TK_FB("5",1),
+                                         {"Punch",0,1,1,"",0.6f,nullptr,"Punch"}, {"Pegel-Angleich",0,1,1,"",1,"Fest|Gemessen"} };
     switch (type)
     {
         case FX_FORGE: return forg;
@@ -354,6 +361,20 @@ inline float formantHz (float cut, int k)
     const int a = (int) x; const float m = x - (float) a;
     return vowels[a][k] + (vowels[a + 1][k] - vowels[a][k]) * m;
 }
+/** Vorbild aus der Plugin-Welt, fuer den Effekt-Browser */
+inline const char* fxRef (int t)
+{
+    switch (t)
+    {
+        case FX_DIST: return "wie Serum Distortion"; case FX_FILTER: return "wie Serum Filter"; case FX_CHORUS: return "Chorus"; case FX_FLANGER: return "Flanger";
+        case FX_PHASER: return "wie PhaseMistress"; case FX_DESTRUCTOR: return "wie Decapitator"; case FX_CRUSH: return "wie Decimort"; case FX_DELAY: return "wie EchoBoy";
+        case FX_REVERB: return "wie Valhalla"; case FX_EQ: return "wie Pro-Q"; case FX_COMP: return "wie Pro-C"; case FX_CLIP: return "wie StandardCLIP";
+        case FX_SIDECHAIN: return "wie ShaperBox"; case FX_OTT: return "wie OTT"; case FX_TRANSIENT: return "Transient Shaper"; case FX_SHAPER: return "wie Kilohearts Shaper";
+        case FX_STEREO: return "wie Ozone Imager"; case FX_SHIFT: return "Frequency Shifter"; case FX_RING: return "Ring Modulator"; case FX_RUMBLE: return "Hardtekk-Rumble";
+        case FX_TAPE: return "wie Kramer Tape"; case FX_GATE: return "Trance Gate"; case FX_FORGE: return "wie Saturn 2";
+        default: return "";
+    }
+}
 inline const char* fxHint (int t)
 {
     switch (t)
@@ -382,7 +403,7 @@ inline std::vector<FrozenValue> frozenValues (int mode, int note)
     const std::pair<int, float> y[] = {
         { LY_LVL, 1 }, { LY_MUTE, 0 }, { LY_SOLO, 0 }, { LY_SRC, 1 }, { LY_ROOT, (float) note }, { LY_START, 0 }, { LY_TUNE, 0 }, { LY_FINE, 0 }, { LY_PAN, 0 },
         { LY_LOOP, 0 }, { LY_FREE, 1 }, { LY_SUB, 0 }, { LY_DRV, 0 }, { LY_DRV2, 0 }, { LY_PREAMT, 0 }, { LY_PAMT, 0 }, { LY_FAMT, 0 }, { LY_FTYPE, 9 }, { LY_LOWCUT, 20 },
-        { LY_KEY, 0 }, { LY_GLIDE, 0 }, { LY_H2, 0 }, { LY_H3, 0 }, { LY_H5, 0 }, { LY_MONO, 20 }, { LY_PHASE, 0 } };
+        { LY_KEY, 0 }, { LY_GLIDE, 0 }, { LY_H2, 0 }, { LY_H3, 0 }, { LY_H5, 0 }, { LY_MONO, 20 }, { LY_PHASE, 0 }, { LY_ATT, 0 } };   // Attack steckt schon im Sample
     for (auto& e : y) v.push_back ({ modeParam (mode, Y (0, e.first)), e.second });
     for (int l = 1; l < NUM_LAYERS; ++l) { v.push_back ({ modeParam (mode, Y (l, LY_MUTE)), 1 }); v.push_back ({ modeParam (mode, Y (l, LY_SOLO)), 0 }); }
     return v;
