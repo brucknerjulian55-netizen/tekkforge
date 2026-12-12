@@ -1,5 +1,6 @@
 // Prueft die Klangerzeugung ohne JUCE: g++ -std=c++17 -O2 -ISource Tests/engine_test.cpp -o engine_test
 #include "dsp/KickAnalysis.h"
+#include "dsp/KickMatch.h"
 #include "dsp/SampleAnalysis.h"
 #include <cstdio>
 #include <fstream>
@@ -359,6 +360,29 @@ int main()
             std::printf ("Kick %-18s Spitze %.2f  Laenge %4.0f ms  Obertoene 2/3: %.0f %% / %.0f %%\n", pt.name, pk, lastSound (L), 100 * h2 / (f0 + 1e-9), 100 * h3 / (f0 + 1e-9));
             check (inRange && fin && pk > 0.05f && pk < 4.0f, "Kick-Charakter klingt");
             if (std::string (pt.name) == "Minimal Kick") check (h2 / (f0 + 1e-9) < 0.15 && h3 / (f0 + 1e-9) < 0.15, "Minimal ist sauber");
+        }
+    }
+
+    // Kick nachbauen: Klangfarbe einer bekannten Kick wiederfinden, Klick nur wenn einer da ist
+    {
+        auto shapes = std::make_unique<EnvShapes>();
+        for (const char* nm : { "Hardtekk Rohling", "Minimal Kick", "Gabber" })
+        {
+            const Patch* pt = nullptr; for (const auto& q : kickPatches()) if (std::string (q.name) == nm) pt = &q;
+            auto t = defaults(); t[G_MODE] = KICK; t[G_LIMIT] = 0;
+            for (int l = 0; l < NUM_LAYERS; ++l) t[(size_t) modeParam (KICK, Y (l, LY_MUTE))] = l == 1 ? 0.0f : 1.0f;
+            for (int sl = 0; sl < NUM_SLOTS; ++sl) t[(size_t) slotParam (sl, S_ON)] = 0;
+            for (const auto& e : patchValues (*pt)) t[(size_t) modeParam (KICK, Y (1, e.first))] = e.second;
+            t[(size_t) modeParam (KICK, Y (1, LY_MUTE))] = 0;
+            auto e2 = std::make_unique<Engine>(); e2->allocate (SR); e2->setSampleRate (SR); e2->envShapes = shapes.get();
+            const int n = (int) SR; std::vector<float> L ((size_t) n), R ((size_t) n);
+            e2->noteOn (33, 1.0f, t.data()); for (int i = 0; i < n; i += 64) e2->process (L.data() + i, R.data() + i, std::min (64, n - i), t.data(), 150.0, -1.0);
+            const bool addClick = std::string (nm) == "Minimal Kick";
+            if (addClick) { unsigned st = 7; for (int i = 0; i < 300; ++i) { st = st * 1664525u + 1013904223u; L[(size_t) i + 2] += 0.5f * ((float) (st >> 9) / 8388608.0f - 1.0f) * std::exp (-(float) i / 60.0f); } }
+            const auto res = matchKickTimbre (L, SR, t, shapes.get(), KICK, 1, 33);
+            std::printf ("Nachbau %-16s Welle %s, Treffer %.0f %% (Sinus %.0f %%), Klick %s\n", nm, waveInfos()[res.table].name, res.match, res.sineMatch, res.click.empty() ? "nein" : "ja");
+            check (res.match > 85.0f && res.match > res.sineMatch, "Nachbau trifft die Klangfarbe");
+            check (res.click.empty() != addClick, "Klick nur wenn einer da ist");
         }
     }
 

@@ -4,6 +4,8 @@
 #include "ui/Live.h"
 #include "dsp/SampleAnalysis.h"
 #include "dsp/KickAnalysis.h"
+#include "dsp/KickMatch.h"
+#include <thread>
 #include <mutex>
 using namespace tk;
 using juce::Colour; using juce::Graphics; using juce::Rectangle; using juce::String; using juce::Path;
@@ -3656,8 +3658,72 @@ public:
         static const char* names[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "H" };
         d.e.kickInfo = f.getFileNameWithoutExtension() + ": " + String (juce::roundToInt (r.startHz)) + U (" → ") + String (r.endHz, 1) + " Hz ("
                        + names[((r.endNote % 12) + 12) % 12] + String (r.endNote / 12 - 1) + "), " + String (r.pitchSemis, 1) + U (" Halbtöne in ") + String (juce::roundToInt (r.pitchMs)) + " ms, "
-                       + String (juce::roundToInt (r.lengthMs)) + " ms lang." + (r.click > 0.3f ? U (" Viel Klick: Klick-Ebene dazunehmen.") : String());
+                       + String (juce::roundToInt (r.lengthMs)) + " ms lang.";
         d.e.requestRebuild();
+        startTimbreMatch (std::move (mono), (float) rd->sampleRate, r, f.getFileNameWithoutExtension());
+    }
+    /** Teil 2 im Hintergrund: Welle, Position, Drive und Klick suchen. Laeuft rund eine Sekunde. */
+    void startTimbreMatch (std::vector<float> mono, float sr, KickAnalysis a, String name)
+    {
+        static std::atomic<int> generation { 0 };
+        const int gen = ++generation;
+        // Kopien fuer den Hintergrund: Parameter und die eben gesetzten Kurven
+        std::vector<float> base ((size_t) NUM_PARAMS);
+        for (int i = 0; i < NUM_PARAMS; ++i) base[(size_t) i] = d.p.rawValue (i);
+        auto shapes = std::make_shared<EnvShapes>();
+        for (size_t i = 0; i < shapes->size(); ++i)
+        {
+            auto& dst = (*shapes)[i]; const auto& src = d.p.envShapes[i];
+            dst.on.store (src.on.load()); dst.count.store (src.count.load());
+            for (int k = 0; k < ENV_NODES; ++k) { dst.x[k].store (src.x[k].load()); dst.y[k].store (src.y[k].load()); dst.c[k].store (src.c[k].load()); }
+        }
+        const int mode = d.mode, lay = layer, note = juce::jlimit (24, 60, a.endNote);
+        auto* proc = &d.p;
+        juce::Component::SafePointer<TekkforgeEditor> ed (&d.e);
+        const auto info = d.e.kickInfo;
+        d.e.kickInfo = info + U (" Klangfarbe wird gesucht …");
+        std::thread ([=, mono = std::move (mono)]
+        {
+            int lastPct = -1;
+            auto res = matchKickTimbre (mono, sr, base, shapes.get(), mode, lay, note, [&] (float p)
+            {
+                const int pct = (int) (p * 10) * 10;
+                if (pct == lastPct) return; lastPct = pct;
+                juce::MessageManager::callAsync ([ed, info, pct, gen] { if (ed != nullptr && gen == generation.load()) { ed->kickInfo = info + U (" Klangfarbe wird gesucht … ") + String (pct) + " %"; ed->repaint(); } });
+            });
+            juce::MessageManager::callAsync ([ed, proc, res = std::move (res), info, name, mode, lay, gen] () mutable
+            {
+                if (ed == nullptr || gen != generation.load()) return;
+                const auto set = [&] (int l, int prm, float real) { PRef x { proc->param (modeParam (mode, Y (l, prm))) }; x.begin(); x.setReal (real); x.end(); };
+                set (lay, LY_TABLE, (float) res.table); set (lay, LY_WAVE, res.wave); set (lay, LY_DRV, res.drive); set (lay, LY_DRVTYPE, (float) res.driveType);
+                set (lay, LY_DRV2, 0); set (lay, LY_H2, 0); set (lay, LY_H3, 0); set (lay, LY_H5, 0); set (lay, LY_FTYPE, 9); set (lay, LY_PREAMT, 0); set (lay, LY_UNI, 1);
+                String clickText;
+                const int clickLayer = lay == 2 ? 0 : 2;
+                if (! res.click.empty())
+                {
+                    auto dir = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("Tekkforge").getChildFile ("Klicks"); dir.createDirectory();
+                    auto file = dir.getChildFile ("Klick aus " + juce::File::createLegalFileName (name) + ".wav"); file.deleteFile();
+                    if (auto os = std::unique_ptr<juce::FileOutputStream> (file.createOutputStream()))
+                    {
+                        juce::WavAudioFormat wav;
+                        if (auto w = std::unique_ptr<juce::AudioFormatWriter> (wav.createWriterFor (os.get(), 44100.0, 1, 24, {}, 0)))
+                        {
+                            os.release();
+                            juce::AudioBuffer<float> b (1, (int) res.click.size()); b.copyFrom (0, 0, res.click.data(), (int) res.click.size());
+                            w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples()); w.reset();
+                            ed->loadSampleFile (file, clickLayer);
+                            set (clickLayer, LY_MUTE, 0); set (clickLayer, LY_LVL, juce::jlimit (0.1f, 1.0f, res.clickLevel)); set (clickLayer, LY_PAMT, 0);
+                            set (clickLayer, LY_LEN, 25); set (clickLayer, LY_PITCH, 0); set (clickLayer, LY_FREE, 1); set (clickLayer, LY_ATT, 0);
+                            clickText = U (" Klick herausgelöst und auf Ebene ") + String (clickLayer + 1) + U (" gelegt.");
+                        }
+                    }
+                }
+                ed->kickInfo = info + U (" Klangfarbe: ") + U (waveInfos()[res.table].name) + U (", Übereinstimmung ") + String (juce::roundToInt (res.match))
+                               + U (" % (reiner Sinus wäre ") + String (juce::roundToInt (res.sineMatch)) + " %)." + clickText;
+                proc->auditionNow.store (true);
+                ed->requestRebuild();
+            });
+        }).detach();
     }
     /** Klick als Sample erzeugen und auf die dritte Ebene legen */
     void makeClick (int type, bool dark)
@@ -3724,7 +3790,7 @@ public:
         rightTexts[1] = right.removeFromTop (30);
         rightTitles[3] = right.removeFromTop (20);
         auto r3 = right.removeFromTop (30); analyseBtn.setBounds (r3.removeFromLeft (220)); r3.removeFromLeft (4); clickBtn.setBounds (r3);
-        rightTexts[2] = right.removeFromTop (44);
+        rightTexts[2] = right.removeFromTop (78);
         rightTitles[4] = right.removeFromTop (20);
         auto r4 = right.removeFromTop (30); keyBtn.setBounds (r4.removeFromLeft (180)); r4.removeFromLeft (4); tuneBtn.setBounds (r4);
         rightTexts[3] = right.removeFromTop (30);
@@ -3757,7 +3823,7 @@ public:
         g.setColour (c <= -0.05f && c > -1.5f ? theme::hot : theme::dim);
         g.drawFittedText (ph, rightTexts[1], juce::Justification::centredLeft, 2);
         g.setColour (theme::dim);
-        g.drawFittedText (d.e.kickInfo.isNotEmpty() ? d.e.kickInfo : U ("Zieh eine Kick hier rein oder wähle sie: Tonhöhe, Länge und Kurven landen auf der gewählten Ebene."), rightTexts[2], juce::Justification::topLeft, 3);
+        g.drawFittedText (d.e.kickInfo.isNotEmpty() ? d.e.kickInfo : U ("Zieh eine Kick hier rein oder wähle sie: Tonhöhe, Länge, Kurven, Klangfarbe und Klick werden nachgebaut."), rightTexts[2], juce::Justification::topLeft, 5);
         const auto st = d.e.kickStats();
         String tune = U ("Misst den Ton des Tails in der Vorschau.");
         if (st.tailHz > 20.0f)
