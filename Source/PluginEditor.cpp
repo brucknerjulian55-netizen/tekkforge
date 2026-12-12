@@ -131,6 +131,23 @@ public:
     TkLook() { setDefaultSansSerifTypefaceName ("Bahnschrift"); }
     Colour accent = theme::accent (2);
 
+    /** Farben fuer Menues, Tooltips und Laufleisten aus dem aktuellen Design */
+    void refresh()
+    {
+        setColour (juce::PopupMenu::backgroundColourId, theme::plate);
+        setColour (juce::PopupMenu::textColourId, theme::ink);
+        setColour (juce::PopupMenu::headerTextColourId, theme::dim);
+        setColour (juce::PopupMenu::highlightedBackgroundColourId, accent.withAlpha (0.32f));
+        setColour (juce::PopupMenu::highlightedTextColourId, theme::ink);
+        setColour (juce::TooltipWindow::backgroundColourId, theme::plate);
+        setColour (juce::TooltipWindow::textColourId, theme::ink);
+        setColour (juce::TooltipWindow::outlineColourId, theme::line);
+        setColour (juce::ScrollBar::thumbColourId, theme::line);
+        setColour (juce::TextEditor::highlightColourId, accent.withAlpha (0.35f));
+        setColour (juce::CaretComponent::caretColourId, accent);
+    }
+
+    // Neuer Look: Regler mit leuchtendem Bogen und plastischem Knopf
     void drawRotarySlider (Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, juce::Slider& s) override
     {
         const auto b = Rectangle<int> (x, y, w, h).toFloat().reduced (3.0f);
@@ -142,16 +159,61 @@ public:
             Path p; p.addCentredArc (c.x, c.y, rad, rad, 0, from, to, true);
             g.setColour (col); g.strokePath (p, juce::PathStrokeType (t, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         };
-        arc (a0, a1, r - 2, 4.0f, theme::well);
-        arc (a0, ang, r - 2, 4.0f, accent);
-        g.setColour (theme::plateHi); g.fillEllipse (c.x - r + 7, c.y - r + 7, (r - 7) * 2, (r - 7) * 2);
-        Path tick; tick.addRoundedRectangle (-1.5f, -(r - 8), 3.0f, r * 0.42f, 1.5f);
-        g.setColour (theme::ink); g.fillPath (tick, juce::AffineTransform::rotation (ang).translated (c));
+        arc (a0, a1, r - 2, 3.0f, theme::well.brighter (0.05f));
+        if (pos > 0.002f)
+        {
+            arc (a0, ang, r - 2, 8.0f, accent.withAlpha (0.16f));                 // Leuchten
+            arc (a0, ang, r - 2, 3.5f, accent);
+        }
+        // Knopf: Schatten, Verlauf von oben links, feiner Rand
+        const float kr = r - 8.0f;
+        g.setColour (Colour (0x66000000)); g.fillEllipse (c.x - kr, c.y - kr + 2.0f, kr * 2, kr * 2);
+        g.setGradientFill (juce::ColourGradient (theme::plateHi.brighter (0.28f), c.x - kr * 0.6f, c.y - kr * 0.7f, theme::plate.darker (0.25f), c.x + kr * 0.7f, c.y + kr, true));
+        g.fillEllipse (c.x - kr, c.y - kr, kr * 2, kr * 2);
+        g.setColour (Colour (0x16ffffff)); g.drawEllipse (c.x - kr + 0.5f, c.y - kr + 0.5f, kr * 2 - 1, kr * 2 - 1, 1.0f);
+        // Zeiger mit Punkt in der Akzentfarbe
+        const float sx = std::sin (ang), cy = -std::cos (ang);
+        g.setColour (theme::ink.withAlpha (0.9f));
+        g.drawLine (c.x + sx * kr * 0.25f, c.y + cy * kr * 0.25f, c.x + sx * (kr - 3.0f), c.y + cy * (kr - 3.0f), 2.4f);
+        g.setColour (accent); g.fillEllipse (c.x + sx * (kr - 3.0f) - 2.2f, c.y + cy * (kr - 3.0f) - 2.2f, 4.4f, 4.4f);
 
         const float range = (float) s.getProperties().getWithDefault ("range", -1.0f);
-        if (range >= 0.0f) arc (ang, a0 + range * (a1 - a0), r - 2, 4.0f, theme::ink.withAlpha (0.45f));
+        if (range >= 0.0f) arc (ang, a0 + range * (a1 - a0), r - 2, 3.5f, theme::ink.withAlpha (0.45f));
         const float mod = (float) s.getProperties().getWithDefault ("mod", -1.0f);
         if (mod >= 0.0f) { const float m = a0 + mod * (a1 - a0); g.setColour (theme::ink); g.fillEllipse (c.x + (r - 2) * std::sin (m) - 2.5f, c.y - (r - 2) * std::cos (m) - 2.5f, 5.0f, 5.0f); }
+    }
+    // Knoepfe: weicher Verlauf, feine Kante, kraeftige Farben leuchten leicht
+    void drawButtonBackground (Graphics& g, juce::Button& b, const Colour& bg, bool over, bool down) override
+    {
+        auto r = b.getLocalBounds().toFloat().reduced (0.5f);
+        Colour base = bg;
+        if (! b.isEnabled()) base = base.withMultipliedAlpha (0.5f);
+        if (down) base = base.darker (0.15f); else if (over) base = base.brighter (0.1f);
+        const bool strong = base.getSaturation() > 0.35f && base.getBrightness() > 0.4f;
+        if (strong) { g.setColour (base.withAlpha (0.22f)); g.fillRoundedRectangle (r.expanded (1.5f), 9.0f); }
+        g.setGradientFill (juce::ColourGradient (base.brighter (0.1f), 0, r.getY(), base.darker (0.12f), 0, r.getBottom(), false));
+        g.fillRoundedRectangle (r, 7.0f);
+        g.setColour (Colour (0xffffffff).withAlpha (strong ? 0.2f : 0.06f));
+        g.fillRoundedRectangle (r.reduced (6.0f, 0).withHeight (1.0f).translated (0, 1.0f), 0.5f);
+        g.setColour (b.findColour (juce::ComboBox::outlineColourId).withAlpha (over ? 0.95f : 0.55f));
+        g.drawRoundedRectangle (r, 7.0f, 1.0f);
+    }
+    juce::Font getTextButtonFont (juce::TextButton&, int h) override { return theme::font (juce::jlimit (12.5f, 15.0f, (float) h * 0.48f)); }
+    void drawLinearSlider (Graphics& g, int x, int y, int w, int h, float pos, float, float, juce::Slider::SliderStyle st, juce::Slider& s) override
+    {
+        if (st != juce::Slider::LinearHorizontal) { LookAndFeel_V4::drawLinearSlider (g, x, y, w, h, pos, 0, 0, st, s); return; }
+        const float cy = (float) y + (float) h * 0.5f;
+        Rectangle<float> track ((float) x, cy - 2.5f, (float) w, 5.0f);
+        g.setColour (theme::well); g.fillRoundedRectangle (track, 2.5f);
+        g.setColour (accent); g.fillRoundedRectangle (track.withRight (pos), 2.5f);
+        g.setColour (accent.withAlpha (0.25f)); g.fillEllipse (pos - 10.0f, cy - 10.0f, 20.0f, 20.0f);
+        g.setColour (theme::ink); g.fillEllipse (pos - 6.5f, cy - 6.5f, 13.0f, 13.0f);
+        g.setColour (accent); g.drawEllipse (pos - 6.5f, cy - 6.5f, 13.0f, 13.0f, 2.0f);
+    }
+    void drawPopupMenuBackground (Graphics& g, int w, int h) override
+    {
+        g.fillAll (theme::plate);
+        g.setColour (theme::line); g.drawRect (0, 0, w, h, 1);
     }
 };
 
@@ -1037,9 +1099,14 @@ public:
     Panel (Ed& ed, String t) : d (ed), title (std::move (t)) {}
     void paint (Graphics& g) override
     {
-        g.setColour (theme::plateHi.withAlpha (0.5f)); g.fillRoundedRectangle (getLocalBounds().toFloat(), 8.0f);
+        // Neuer Look: Glasflaeche mit Verlauf, feine Lichtkante, Akzentstrich vor dem Titel
+        const auto r = getLocalBounds().toFloat();
+        g.setGradientFill (juce::ColourGradient (theme::plateHi.withAlpha (0.66f), 0, 0, theme::plateHi.withAlpha (0.36f), 0, r.getHeight(), false));
+        g.fillRoundedRectangle (r, 10.0f);
+        g.setColour (Colour (0xffffffff).withAlpha (0.06f)); g.drawRoundedRectangle (r.reduced (0.5f), 10.0f, 1.0f);
+        g.setColour (d.acc); g.fillRoundedRectangle (10.0f, 9.0f, 3.0f, 13.0f, 1.5f);
         g.setColour (theme::ink); g.setFont (theme::font (14.0f, true));
-        g.drawText (title, 10, 6, getWidth() - 20, 18, juce::Justification::centredLeft, false);
+        g.drawText (title, 19, 6, getWidth() - 28, 18, juce::Justification::centredLeft, false);
     }
     template <class T> T* own (std::unique_ptr<T> c) { auto* r = c.get(); addAndMakeVisible (r); keep.push_back (std::move (c)); return r; }
     Knob* knob (int mp, const char* name) { auto* k = own (std::make_unique<Knob> (d, modeParam (d.mode, mp), U (name))); knobs.push_back (k); return k; }
@@ -2935,29 +3002,29 @@ public:
         for (auto* b : { &analyseBtn, &clickBtn, &keyBtn, &tuneBtn })
         { b->setColour (juce::TextButton::buttonColourId, theme::well); b->setColour (juce::TextButton::textColourOffId, theme::ink); b->setColour (juce::ComboBox::outlineColourId, theme::line); addAndMakeVisible (*b); }
         analyseBtn.setButtonText (U ("Kick-Sample analysieren ..."));
-        analyseBtn.onClick = [this]
+        analyseBtn.onClick = [this, safe = SafePointer<KickPage> (this)]
         {
             chooser = std::make_unique<juce::FileChooser> (U ("Kick-Sample wählen"), juce::File::getSpecialLocation (juce::File::userMusicDirectory), "*.wav;*.aif;*.aiff;*.flac;*.mp3");
-            chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [sp = SafePointer<KickPage> (this)] (const juce::FileChooser& c)
+            chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [sp = safe] (const juce::FileChooser& c)
             { if (sp != nullptr && c.getResult().existsAsFile()) sp->analyse (c.getResult()); });
         };
         clickBtn.setButtonText (U ("Klick erzeugen ▾"));
-        clickBtn.onClick = [this]
+        clickBtn.onClick = [this, safe = SafePointer<KickPage> (this)]
         {
             juce::PopupMenu m;
             static const char* names[6] = { "Knack", "Tick", "Beater", "Snap", "Holz", "Knall" };
             for (int i = 0; i < 6; ++i) { m.addItem (1 + i, U (names[i]) + U (" (hell)")); m.addItem (11 + i, U (names[i]) + U (" (dunkel)")); }
-            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&clickBtn), [sp = SafePointer<KickPage> (this)] (int r)
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&clickBtn), [sp = safe] (int r)
             { if (sp != nullptr && r > 0) sp->makeClick ((r - 1) % 10, r > 10); });
         };
         static const char* keys[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "H" };
         keyBtn.setButtonText (d.e.songKey < 0 ? U ("Tonart wählen ▾") : U ("Tonart: ") + keys[d.e.songKey % 12] + (d.e.songKey >= 12 ? "-Moll" : "-Dur"));
-        keyBtn.onClick = [this]
+        keyBtn.onClick = [this, safe = SafePointer<KickPage> (this)]
         {
             juce::PopupMenu m, dur, moll;
             for (int i = 0; i < 12; ++i) { dur.addItem (1 + i, String (keys[i]) + "-Dur", true, d.e.songKey == i); moll.addItem (13 + i, String (keys[i]) + "-Moll", true, d.e.songKey == 12 + i); }
             m.addSubMenu ("Moll", moll); m.addSubMenu ("Dur", dur);
-            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&keyBtn), [sp = SafePointer<KickPage> (this)] (int r) { if (sp != nullptr && r > 0) { sp->d.e.songKey = r - 1; sp->d.e.requestRebuild(); } });
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&keyBtn), [sp = safe] (int r) { if (sp != nullptr && r > 0) { sp->d.e.songKey = r - 1; sp->d.e.requestRebuild(); } });
         };
         tuneBtn.setButtonText (U ("Auf Tonart ziehen"));
         tuneBtn.onClick = [this] { pullToKey(); };
@@ -4280,6 +4347,7 @@ public:
         };
         small (undoB, U ("↶"), U ("Rückgängig (Strg+Z)"), [this] { d.p.undo(); });
         small (redoB, U ("↷"), U ("Wiederholen (Strg+Y)"), [this] { d.p.redo(); });
+        redoB.forward = true;
         small (abB, d.p.abActive == 0 ? "A" : "B", U ("A/B: zwischen zwei Ständen wechseln. Rechtsklick: kopieren, Lautstärke angleichen"), [this] { d.p.abSwitch(); });
         abB.setColour (juce::TextButton::buttonColourId, d.acc); abB.setColour (juce::TextButton::textColourOffId, theme::well);
         abB.onRight = [this] { abMenu(); };
@@ -4289,7 +4357,26 @@ public:
         std::function<void()> onRight;
         void mouseDown (const juce::MouseEvent& e) override { if (e.mods.isPopupMenu()) { if (onRight) onRight(); return; } juce::TextButton::mouseDown (e); }
     };
-    juce::TextButton undoB, redoB; RightButton abB;
+    /** Knopf mit gezeichnetem Pfeil (Rueckgaengig / Wiederholen), unabhaengig von der Schrift */
+    struct ArrowButton : juce::TextButton
+    {
+        bool forward = false;
+        void paintButton (Graphics& g, bool over, bool down) override
+        {
+            getLookAndFeel().drawButtonBackground (g, *this, findColour (juce::TextButton::buttonColourId), over, down);
+            const auto b = getLocalBounds().toFloat().reduced (8.0f, 5.0f);
+            // Bogen oben herum, Pfeilspitze am Ende zeigt nach unten (wie die bekannten Rueckgaengig-Symbole)
+            const float cx = b.getCentreX(), cy = b.getCentreY() + 2.5f, r = b.getHeight() * 0.42f;
+            const float from = forward ? -1.6f : 1.6f, to = -from;
+            Path p; p.addCentredArc (cx, cy, r, r, 0, from, to, true);
+            g.setColour (theme::ink.withAlpha (isEnabled() ? 1.0f : 0.35f));
+            g.strokePath (p, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            const float ex = cx + std::sin (to) * r, ey = cy - std::cos (to) * r;
+            Path tip; tip.addTriangle (ex - 3.5f, ey - 1.0f, ex + 3.5f, ey - 1.0f, ex, ey + 4.0f);
+            g.fillPath (tip);
+        }
+    };
+    ArrowButton undoB, redoB; RightButton abB;
     void abMenu()
     {
         juce::PopupMenu m;
@@ -4300,17 +4387,26 @@ public:
     }
     Rectangle<int> modeArea() const { return { 136, 8, 300, 50 }; }
     Rectangle<int> pageArea() const { return { 444, 8, 390, 50 }; }
-    Rectangle<int> auditionArea() const { return { 840, 16, 86, 34 }; }
+    Rectangle<int> auditionArea() const { return { 840, 10, 86, 30 }; }
     void resized() override
     {
-        quality.setBounds (932, 16, 96, 30);
-        undoB.setBounds (1034, 16, 28, 30); redoB.setBounds (1064, 16, 28, 30); abB.setBounds (1096, 16, 30, 30);
+        quality.setBounds (932, 9, 96, 28);
+        undoB.setBounds (932, 40, 30, 22); redoB.setBounds (965, 40, 30, 22); abB.setBounds (998, 40, 30, 22);
         master.setBounds (getWidth() - 150, 0, 64, 66);
     }
     void paint (Graphics& g) override
     {
-        g.setColour (theme::ink); g.setFont (theme::font (23.0f, true));
-        g.drawText ("Tekkforge", 14, 4, 122, 44, juce::Justification::centredLeft, false);
+        // Neuer Look: Leiste mit Verlauf und Lichtlinie, Logo in Akzentfarbe
+        const auto full = getLocalBounds().toFloat();
+        g.setGradientFill (juce::ColourGradient (theme::well.withAlpha (0.75f), 0, 0, theme::well.withAlpha (0.25f), 0, full.getBottom(), false));
+        g.fillRect (full);
+        g.setGradientFill (juce::ColourGradient (d.acc.withAlpha (0.0f), 0, 0, d.acc.withAlpha (0.8f), full.getCentreX(), 0, false));
+        g.fillRect (0.0f, full.getBottom() - 1.0f, full.getWidth() * 0.5f, 1.0f);
+        g.setGradientFill (juce::ColourGradient (d.acc.withAlpha (0.8f), full.getCentreX(), 0, d.acc.withAlpha (0.0f), full.getRight(), 0, false));
+        g.fillRect (full.getCentreX(), full.getBottom() - 1.0f, full.getWidth() * 0.5f, 1.0f);
+        g.setGradientFill (juce::ColourGradient (theme::ink, 14, 0, d.acc, 136, 0, false));
+        g.setFont (theme::font (22.0f, true));
+        g.drawText ("TEKKFORGE", 14, 4, 122, 44, juce::Justification::centredLeft, false);
         {
             // Rechenzeit des Plugins am Block gemessen
             const float cpu = d.p.cpuLoad.load() * 100.0f;
@@ -4318,28 +4414,42 @@ public:
             g.drawText ("CPU " + String (juce::roundToInt (cpu)) + " %", 16, 44, 110, 14, juce::Justification::centredLeft, false);
         }
 
+        // Modi als Pillen in einer gemeinsamen Schiene
         auto ma = modeArea(); const int w = ma.getWidth() / NUM_MODES;
+        g.setColour (theme::well.withAlpha (0.8f)); g.fillRoundedRectangle (ma.toFloat().reduced (0, 6), 18.0f);
         for (int m = 0; m < NUM_MODES; ++m)
         {
-            auto r = ma.removeFromLeft (w).reduced (2, 0).toFloat();
+            auto r = ma.removeFromLeft (w).reduced (4, 10).toFloat();
             const Colour c = theme::accent (m); const bool sel = m == d.mode;
-            g.setColour (sel ? c : theme::well); g.fillRoundedRectangle (r, 6.0f);
-            g.setColour (sel ? theme::well : c); g.setFont (theme::font (14.0f, true));
+            if (sel)
+            {
+                g.setColour (c.withAlpha (0.25f)); g.fillRoundedRectangle (r.expanded (3.0f), 16.0f);
+                g.setGradientFill (juce::ColourGradient (c.brighter (0.15f), 0, r.getY(), c.darker (0.1f), 0, r.getBottom(), false));
+                g.fillRoundedRectangle (r, 14.0f);
+            }
+            g.setColour (sel ? theme::well : c); g.setFont (theme::font (14.5f, true));
             g.drawText (U (modeName (m)), r, juce::Justification::centred, false);
         }
         static const char* pages[] = { "Synth", "Kick", "Sample", "FX", "EQ", "Matrix", "Guide", "Presets" };
         auto pa = pageArea(); const int pw = pa.getWidth() / 8;
+        // Seiten als Reiter: aktive Seite hell mit leuchtendem Strich darunter
         for (int i = 0; i < 8; ++i)
         {
             auto r = pa.removeFromLeft (pw).reduced (2, 8).toFloat();
             const bool sel = pageOrder[i] == e.getPage();
-            g.setColour (sel ? theme::ink : theme::plateHi); g.fillRoundedRectangle (r, 5.0f);
-            g.setColour (sel ? theme::well : theme::ink); g.setFont (theme::font (13.0f, sel));
+            if (sel) { g.setColour (theme::plateHi.withAlpha (0.6f)); g.fillRoundedRectangle (r, 6.0f); }
+            g.setColour (sel ? theme::ink : theme::dim); g.setFont (theme::font (13.5f, sel));
             g.drawFittedText (pages[i], r.toNearestInt().reduced (1, 0), juce::Justification::centred, 1, 0.8f);
+            if (sel)
+            {
+                g.setColour (d.acc.withAlpha (0.3f)); g.fillRoundedRectangle (r.getX() + 6, r.getBottom() + 1.0f, r.getWidth() - 12, 5.0f, 2.5f);
+                g.setColour (d.acc); g.fillRoundedRectangle (r.getX() + 8, r.getBottom() + 2.0f, r.getWidth() - 16, 3.0f, 1.5f);
+            }
         }
         {
             auto r = auditionArea().toFloat();
-            g.setColour (e.auditionOn ? d.acc : theme::well); g.fillRoundedRectangle (r, 5.0f);
+            if (e.auditionOn) { g.setColour (d.acc.withAlpha (0.25f)); g.fillRoundedRectangle (r.expanded (2.0f), 16.0f); }
+            g.setColour (e.auditionOn ? d.acc : theme::well); g.fillRoundedRectangle (r, 14.0f);
             g.setColour (e.auditionOn ? theme::well : theme::ink); g.setFont (theme::font (13.0f, e.auditionOn));
             g.drawText (U ("Vorhören"), r, juce::Justification::centred, false);
         }
@@ -4514,7 +4624,7 @@ void TekkforgeEditor::rebuild()
     keys->setColour (juce::MidiKeyboardComponent::mouseOverKeyOverlayColourId, theme::accent (mode).withAlpha (0.3f));
     ctx.reset (new Ed { *this, proc, mode, theme::accent (mode) });
     live->sync();
-    look->accent = ctx->acc;
+    look->accent = ctx->acc; look->refresh();
     auto& d = *ctx;
 
     top = std::make_unique<TopBar> (*this, d);
@@ -4574,7 +4684,7 @@ void TekkforgeEditor::resized()
     auto b = Rectangle<int> (0, 0, 1280, 960);
     if (top != nullptr) top->setBounds (b.removeFromTop (66));
     keys->setBounds (b.removeFromBottom (72).reduced (10, 0).withTrimmedBottom (8));
-    if (update != nullptr) update->setBounds (932, 47, 96, 17);
+    if (update != nullptr) update->setBounds (840, 45, 86, 17);
     if (page != nullptr) page->setBounds (b.reduced (10, 4));
     const auto t = juce::AffineTransform::scale (theme::uiScale);
     for (auto* c : getChildren()) c->setTransform (t);
@@ -4689,7 +4799,7 @@ void TekkforgeEditor::timerCallback()
     // Im Designer wird nicht neu gebaut, sonst verschwindet der Farbwaehler unter der Maus. Dort wird nur neu gezeichnet.
     if (theme::version != lastTheme && pageIndex == 8)
     {
-        lastTheme = theme::version; ctx->acc = theme::accent (mode); look->accent = ctx->acc; live->sync(); repaint();
+        lastTheme = theme::version; ctx->acc = theme::accent (mode); look->accent = ctx->acc; look->refresh(); live->sync(); repaint();
     }
     if (mode != lastMode || theme::version != lastTheme || proc.sampleVersion.load() != lastSample) { rebuild(); return; }
     if (const int cv = proc.ccVersion.load(); cv != lastCc) { if (lastCc >= 0) proc.saveCcMap(); lastCc = cv; }
