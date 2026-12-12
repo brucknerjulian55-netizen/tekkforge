@@ -1768,7 +1768,7 @@ struct FxCategory { const char* name; std::vector<int> types; };
 static const std::vector<FxCategory>& fxCategories()
 {
     static const std::vector<FxCategory> c {
-        { "Verzerrung", { FX_DIST, FX_DESTRUCTOR, FX_CLIP, FX_SHAPER, FX_CRUSH, FX_TAPE } },
+        { "Verzerrung und Sättigung", { FX_FORGE, FX_DIST, FX_DESTRUCTOR, FX_CLIP, FX_SHAPER, FX_CRUSH, FX_TAPE } },
         { "Filter und EQ", { FX_FILTER, FX_EQ } },
         { "Dynamik", { FX_COMP, FX_OTT, FX_TRANSIENT, FX_SIDECHAIN, FX_GATE } },
         { "Modulation", { FX_CHORUS, FX_FLANGER, FX_PHASER, FX_SHIFT, FX_RING } },
