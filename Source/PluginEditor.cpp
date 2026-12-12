@@ -2715,6 +2715,40 @@ private:
     Ed& d; FxPage& page; float last = -1; bool dragging = false;
 };
 
+/** Ein- und Ausgangspegel des sichtbaren Effekts, wie im Kopf eines Plugins */
+class SlotIoMeter : public Ticking
+{
+public:
+    SlotIoMeter (Ed& ed, int s) : d (ed), slot (s) {}
+    void tick() override
+    {
+        const float out = d.p.slotOut[(size_t) slot].load (std::memory_order_relaxed), gn = d.p.slotGain[(size_t) slot].load (std::memory_order_relaxed);
+        const float o = 20.0f * std::log10 (out + 1e-6f), i = o - gn;
+        lvOut = juce::jmax (o, lvOut - 1.5f); lvIn = juce::jmax (i, lvIn - 1.5f);
+        repaint();
+    }
+    void paint (Graphics& g) override
+    {
+        auto b = getLocalBounds().toFloat();
+        const auto row = [&] (Rectangle<float> r, const char* name, float db)
+        {
+            g.setColour (theme::dim); g.setFont (theme::font (11.5f));
+            g.drawText (U (name), r.removeFromLeft (28), juce::Justification::centredLeft, false);
+            auto val = r.removeFromRight (52);
+            auto bar = r.reduced (2, 4);
+            g.setColour (theme::well); g.fillRoundedRectangle (bar, 3.0f);
+            const float t = juce::jlimit (0.0f, 1.0f, (db + 48.0f) / 54.0f);
+            g.setColour (db > -0.5f ? theme::hot : d.acc); g.fillRoundedRectangle (bar.withWidth (bar.getWidth() * t), 3.0f);
+            g.setColour (theme::line); g.drawVerticalLine ((int) (bar.getX() + bar.getWidth() * 48.0f / 54.0f), bar.getY(), bar.getBottom());
+            g.setColour (theme::ink); g.setFont (theme::font (11.5f, true));
+            g.drawText (db < -70.0f ? String ("-inf") : String (db, 1), val, juce::Justification::centredRight, false);
+        };
+        row (b.removeFromTop (b.getHeight() / 2), "Ein", lvIn); row (b, "Aus", lvOut);
+    }
+private:
+    Ed& d; int slot; float lvIn = -100, lvOut = -100;
+};
+
 class FxPage : public Ticking, public juce::DragAndDropTarget
 {
 public:
@@ -2799,6 +2833,26 @@ public:
                                               PRef m { d.p.param (slotParam (s, S_MIX)) }; m.begin(); m.setReal (mix); m.end(); };
             delBtn.setButtonText (U ("Entfernen"));
             delBtn.onClick = [this, s] { d.p.removeFx (s); d.e.requestRebuild(); };
+            // Effektkopf: An/Aus, Werks-Presets, Pegel davor und danach
+            const bool isOn = d.p.rawValue (slotParam (s, S_ON)) > 0.5f;
+            styleBtn (bypassBtn, isOn); bypassBtn.setButtonText (isOn ? U ("An") : U ("Aus"));
+            bypassBtn.onClick = [this, s] { PRef r { d.p.param (slotParam (s, S_ON)) }; r.begin(); r.setReal (d.p.rawValue (slotParam (s, S_ON)) > 0.5f ? 0.0f : 1.0f); r.end(); d.e.requestRebuild(); };
+            addAndMakeVisible (bypassBtn);
+            styleBtn (presetBtn, false); presetBtn.setButtonText (U ("Presets ") + juce::String::fromUTF8 ("\xe2\x96\xbe"));
+            presetBtn.setEnabled (! tk::fxPresets (t).empty());
+            presetBtn.onClick = [this, s, t]
+            {
+                juce::PopupMenu m; int id = 1;
+                for (auto& pr : tk::fxPresets (t)) m.addItem (id++, U (pr.name));
+                m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&presetBtn), [this, s, t] (int r)
+                {
+                    if (r <= 0) return;
+                    d.p.applyFxPreset (s, t, r - 1);
+                    d.e.requestRebuild();
+                });
+            };
+            addAndMakeVisible (presetBtn);
+            ioMeter = std::make_unique<SlotIoMeter> (d, s); addAndMakeVisible (*ioMeter);
 
             visualKey = viewKey();
             const FxP* info0 = fxInfo (t);
@@ -2963,8 +3017,11 @@ public:
         if (browser != nullptr) browser->setBounds (b);
         if (view == nullptr) return;
         auto head = b.removeFromTop (40);
-        typeBtn.setBounds (head.removeFromLeft (260));
-        for (auto* x : { &delBtn, &resetBtn, &dupBtn }) { x->setBounds (head.removeFromRight (120)); head.removeFromRight (6); }
+        bypassBtn.setBounds (head.removeFromLeft (56)); head.removeFromLeft (6);
+        typeBtn.setBounds (head.removeFromLeft (210)); head.removeFromLeft (6);
+        presetBtn.setBounds (head.removeFromLeft (110)); head.removeFromLeft (12);
+        for (auto* x : { &delBtn, &resetBtn, &dupBtn }) { x->setBounds (head.removeFromRight (108)); head.removeFromRight (6); }
+        if (ioMeter != nullptr) ioMeter->setBounds (head.reduced (6, 0));
         b.removeFromTop (10);
         if (! bandTabs.empty())
         {
@@ -3062,7 +3119,8 @@ private:
     Rectangle<int> hintArea, right;
     std::vector<std::unique_ptr<FxChainRow>> rows;
     std::vector<std::unique_ptr<juce::TextButton>> scopeTabs;
-    juce::TextButton addBtn, typeBtn, dupBtn, resetBtn, delBtn, chainSave, chainLoad;
+    juce::TextButton addBtn, typeBtn, dupBtn, resetBtn, delBtn, chainSave, chainLoad, bypassBtn, presetBtn;
+    std::unique_ptr<SlotIoMeter> ioMeter;
     juce::Slider branchMix; bool hasBranch = false; Rectangle<int> branchArea;
     std::unique_ptr<juce::FileChooser> chooser;
     std::unique_ptr<Spectrum> analyzer; std::unique_ptr<FxVisual> visual;

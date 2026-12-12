@@ -91,5 +91,5 @@ Bestehende Typen bleiben (Presets!), werden aufgewertet. Neue Typen werden hinte
 - [x] Filter/EQ
 - [x] Dynamik
 - [x] Modulation/Raum/Stereo/Utility
-- [ ] Effekt-Presets und Effektkopf
-- [ ] Release 2.0.0
+- [x] Effekt-Presets und Effektkopf
+- [x] Release 2.0.0

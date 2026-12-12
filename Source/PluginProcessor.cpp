@@ -237,6 +237,20 @@ void TekkforgeProcessor::setFxType (int slot, int type)
     resetFxCurve (slot, type);
     ++fxVersion;
 }
+void TekkforgeProcessor::applyFxPreset (int slot, int type, int index)
+{
+    const auto& list = tk::fxPresets (type);
+    if (index < 0 || index >= (int) list.size() || (int) rawValue (slotParam (slot, S_TYPE)) != type) return;
+    const tk::FxP* info = tk::fxInfo (type);
+    std::vector<float> real ((size_t) FX_PARAMS);
+    for (int k = 0; k < FX_PARAMS; ++k) real[(size_t) k] = info[k].def;
+    for (auto [k, v] : list[(size_t) index].values) if (k >= 0 && k < FX_PARAMS) real[(size_t) k] = v;
+    for (int k = 0; k < FX_PARAMS; ++k)
+    {
+        auto* p = param (slotParam (slot, S_P1 + k));
+        p->beginChangeGesture(); p->setValueNotifyingHost (tk::fxNorm (info[k], real[(size_t) k])); p->endChangeGesture();
+    }
+}
 int TekkforgeProcessor::addFx (int scope, int type, int atIndex)
 {
     const int first = scopeFirst (scope);

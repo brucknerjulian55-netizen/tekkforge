@@ -128,6 +128,32 @@ int main()
         CHECK (std::fabs (p.param (modeParam (KICK, Y (1, LY_CUT)))->getValue() - keep) < 1e-6f, "gesperrte Ebene bleibt");
     }
 
+    // Werks-Presets der Effekte: jeder Wert gueltig und kommt an
+    {
+        p.resetToDefaults(); int count = 0; bool ok = true;
+        for (int t = 1; t < FX_TYPES; ++t)
+        {
+            const FxP* info = fxInfo (t);
+            for (size_t i = 0; i < fxPresets (t).size(); ++i)
+            {
+                const auto& pr = fxPresets (t)[i];
+                for (auto [k, v] : pr.values)
+                    if (k < 0 || k >= FX_PARAMS || v < info[k].min - 1e-4f || v > info[k].max + 1e-4f || info[k].label == nullptr)
+                    { ok = false; std::printf ("Preset %s: Regler %d Wert %.2f ungueltig\n", pr.name, k, v); }
+                const int sl = p.addFx (0, t);
+                p.applyFxPreset (sl, t, (int) i);
+                for (auto [k, v] : pr.values)
+                {
+                    const float got = fxReal (info[k], p.param (slotParam (sl, S_P1 + k))->getValue());
+                    if (std::fabs (got - v) > 0.02f * (info[k].max - info[k].min) + 1e-3f) { ok = false; std::printf ("Preset %s: Regler %d %.3f statt %.3f\n", pr.name, k, got, v); }
+                }
+                p.removeFx (sl); ++count;
+            }
+        }
+        std::printf ("Effekt-Presets geprueft: %d\n", count);
+        CHECK (ok && count >= 50, "Werks-Presets der Effekte");
+    }
+
     // 3) Bilder der Seiten fuer die Sichtpruefung
     if (auto* shotDir = std::getenv ("TK_SHOT"))
     {
@@ -196,7 +222,7 @@ int main()
             const int sl = p.addFx (1, ty); te->fxScope = 1; te->selectedSlot = sl;
             if (ty == FX_RESONATOR) setFx (sl, 2, 3);
             if (ty == FX_LIMITER) setFx (sl, 0, 10);
-            if (ty == FX_COMP) { setFx (sl, 0, -30); setFx (sl, 10, 1); }
+            if (ty == FX_COMP) p.applyFxPreset (sl, FX_COMP, 3);
             if (ty == FX_OTT) setFx (sl, 0, 0.8f);
             if (ty == FX_UTILITY) setFx (sl, 2, 1.6f);
             liveShot (nm);

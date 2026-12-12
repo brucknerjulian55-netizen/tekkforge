@@ -427,6 +427,45 @@ inline const char* fxHint (int t)
     }
 }
 
+/** Werks-Presets je Effekt: Name und echte Werte (Index, Wert); nicht genannte Regler gehen auf ihren Standard */
+struct FxPreset { const char* name; std::vector<std::pair<int, float>> values; };
+inline const std::vector<FxPreset>& fxPresets (int t)
+{
+    static const std::vector<FxPreset> none;
+    static const std::vector<FxPreset> dist { { "Warm Tube", { { 1, 0 }, { 0, 8 } } }, { "Hardtekk Kante", { { 1, 3 }, { 0, 20 }, { 8, 2 }, { 9, 900 } } },
+                                              { "Lin Fold Growl", { { 1, 12 }, { 0, 16 }, { 2, 6000 } } }, { "Nur die Mitten", { { 1, 2 }, { 0, 18 }, { 8, 3 }, { 9, 1200 }, { 10, 0.4f } } },
+                                              { "Diode Biss", { { 1, 10 }, { 0, 14 } } }, { "Downsample Dreck", { { 1, 14 }, { 0, 24 }, { 2, 9000 } } } };
+    static const std::vector<FxPreset> forg { { "Sauberer Sub, heisse Mitten", { } }, { "Drei Baender Tekk", { { 0, 3 }, { 7, 0 }, { 8, 0 }, { 12, 6 }, { 13, 10 }, { 17, 4 }, { 18, 8 } } },
+                                              { "Nur Klick anheizen", { { 0, 2 }, { 1, 1500 }, { 7, 0 }, { 8, 0 }, { 12, 4 }, { 13, 14 } } },
+                                              { "Voller Druck", { { 0, 2 }, { 7, 0 }, { 8, 3 }, { 12, 6 }, { 13, 14 }, { 32, 0.8f } } } };
+    static const std::vector<FxPreset> dest { { "Roehre leicht", { { 6, 1 }, { 0, 12 }, { 1, 0 }, { 2, 0 }, { 3, 0 } } }, { "Punish", { { 7, 1 }, { 0, 12 }, { 1, 0.2f } } },
+                                              { "Thump und Biss", { { 6, 2 }, { 8, 0.7f }, { 0, 18 } } }, { "Kaputt", { { 0, 40 }, { 1, 0.8f }, { 2, 0.5f } } } };
+    static const std::vector<FxPreset> clip { { "Transparent", { { 0, 3 }, { 7, 1 } } }, { "Hart laut", { { 0, 12 }, { 7, 0 } } }, { "Analog warm", { { 0, 8 }, { 7, 2 } } }, { "Tekk", { { 0, 14 }, { 7, 3 } } } };
+    static const std::vector<FxPreset> filt { { "Tiefpass weich", { { 0, 0 }, { 1, 1800 }, { 2, 0.2f } } }, { "Ladder Acid", { { 0, 7 }, { 1, 700 }, { 2, 0.85f }, { 8, 0.6f } } },
+                                              { "Comb metallisch", { { 0, 8 }, { 1, 220 }, { 2, 0.8f } } }, { "Formant Stimme", { { 0, 10 }, { 1, 2500 }, { 2, 0.5f }, { 10, 1 }, { 5, 0.4f }, { 4, 0.3f } } },
+                                              { "Hochpass fuer Topkick", { { 0, 5 }, { 1, 200 }, { 2, 0.1f } } } };
+    static const std::vector<FxPreset> reso { { "A-Moll Glocke", { { 0, 9 }, { 1, 2 }, { 2, 4 }, { 4, 2.5f }, { 5, 0.8f } } }, { "Tiefer Sub-Ton", { { 1, 1 }, { 2, 0 }, { 4, 1.2f }, { 5, 0.3f } } },
+                                              { "Power-Akkord Drive", { { 2, 6 }, { 6, 0.6f }, { 4, 1.5f } } }, { "Kurzer Klick-Ton", { { 1, 4 }, { 4, 0.15f }, { 5, 0.9f } } } };
+    static const std::vector<FxPreset> comp { { "Kick zusammenhalten", { { 0, -16 }, { 1, 4 }, { 2, 10 }, { 3, 80 }, { 10, 1 } } }, { "Opto weich", { { 0, -20 }, { 1, 3 }, { 10, 2 }, { 11, 1 } } },
+                                              { "Bus Kleber", { { 0, -14 }, { 1, 2 }, { 2, 30 }, { 3, 200 }, { 10, 3 } } }, { "Pumpen", { { 0, -30 }, { 1, 10 }, { 2, 1 }, { 3, 220 }, { 10, 4 } } } };
+    static const std::vector<FxPreset> limi { { "Sicher", { { 1, -0.3f } } }, { "Laut", { { 0, 6 }, { 4, 1 } } }, { "Tekk Wand", { { 0, 9 }, { 4, 2 }, { 3, 0.5f } } } };
+    static const std::vector<FxPreset> ottp { { "Dezent", { { 0, 0.25f } } }, { "Klassisch", { { 0, 0.6f } } }, { "Nur abwaerts", { { 0, 0.7f }, { 8, 0 } } }, { "Alles nach vorn", { { 0, 1 }, { 5, -4 } } } };
+    static const std::vector<FxPreset> dela { { "Achtel Ping-Pong", { { 6, 1 }, { 7, 4 }, { 1, 0.45f } } }, { "Tape Echo", { { 12, 1 }, { 1, 0.55f }, { 2, 3500 } } },
+                                              { "BBD dunkel", { { 12, 2 }, { 1, 0.5f } } }, { "Slap", { { 6, 0 }, { 0, 90 }, { 1, 0.1f }, { 4, 0 } } } };
+    static const std::vector<FxPreset> reve { { "Kleiner Raum", { { 0, 0.25f }, { 6, 5 } } }, { "Halle", { { 0, 0.8f }, { 6, 30 }, { 1, 0.5f } } },
+                                              { "Kick-Fahne geduckt", { { 0, 0.6f }, { 7, 0.9f }, { 3, 400 } } }, { "Unendlich", { { 8, 1 } } } };
+    static const std::vector<FxPreset> tape { { "Leicht", { { 0, 0.25f } } }, { "Kassette alt", { { 0, 0.6f }, { 10, 0.7f }, { 1, 0.4f } } }, { "Fetter Bauch", { { 0, 0.5f }, { 8, 4 }, { 9, 70 } } } };
+    static const std::vector<FxPreset> util { { "Mono-Bass 120 Hz", { { 3, 1 }, { 4, 120 } } }, { "Ganz mono", { { 7, 1 } } }, { "Breiter", { { 2, 1.5f }, { 3, 1 } } } };
+    static const std::vector<FxPreset> dime { { "Dezent", { { 1, 0.3f } } }, { "Breit", { { 0, 0.7f }, { 1, 0.8f } } }, { "Gross und langsam", { { 0, 1 }, { 1, 0.7f }, { 4, 0.1f } } } };
+    switch (t)
+    {
+        case FX_DIST: return dist; case FX_FORGE: return forg; case FX_DESTRUCTOR: return dest; case FX_CLIP: return clip; case FX_FILTER: return filt;
+        case FX_RESONATOR: return reso; case FX_COMP: return comp; case FX_LIMITER: return limi; case FX_OTT: return ottp; case FX_DELAY: return dela;
+        case FX_REVERB: return reve; case FX_TAPE: return tape; case FX_UTILITY: return util; case FX_DIMENSION: return dime;
+        default: return none;
+    }
+}
+
 /** Einstellungen nach dem Fertig-Rendern: Alles ist neutral, nur das Sample auf Ebene 1 klingt unveraendert. */
 struct FrozenValue { int index; float value; };
 inline std::vector<FrozenValue> frozenValues (int mode, int note)

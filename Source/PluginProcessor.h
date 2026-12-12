@@ -136,7 +136,8 @@ public:
     void resetFxOrder();
     int fxSlotAt (int pos) const { return fxOrder[(size_t) pos].load (std::memory_order_relaxed); }
     int fxPosition (int slot) const;                       // Position in der Kette, ab 0 innerhalb des Bereichs
-    std::vector<int> fxChain (int scope) const;            // benutzte Slots in Kettenreihenfolge
+    std::vector<int> fxChain (int scope) const;
+    void applyFxPreset (int slot, int type, int index);    // Werks-Preset: alle Regler auf Standard, dann die Werte des Presets            // benutzte Slots in Kettenreihenfolge
     void moveFx (int slot, int toIndex);                   // toIndex = Platz unter den benutzten Slots
     int addFx (int scope, int type, int atIndex = -1);     // -1 wenn kein Slot frei ist
     void setFxType (int slot, int type);                   // setzt die Regler auf die Startwerte des Effekts
